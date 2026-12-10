@@ -465,6 +465,10 @@ namespace BW1Import
 
 			uint32 SectionCount = 0;
 			ReadU32(SectionCount);
+			// One polygon group per material: the build gives the n-th group the n-th
+			// material, so several sharing one would leave the rest without.
+			TMap<uint32, FPolygonGroupID> Groups;
+			TArray<uint32> GroupMaterials;
 			int32 Triangles = 0;
 			for (uint32 S = 0; S < SectionCount; ++S)
 			{
@@ -487,8 +491,6 @@ namespace BW1Import
 				FMemory::Memcpy(I.GetData(), Data.GetData() + Off, 4 * NumI);
 				Off += 4 * NumI;
 
-				const FPolygonGroupID Group = MD.CreatePolygonGroup();
-				SlotNames[Group] = *FString::Printf(TEXT("Slot%u"), MatIndex);
 				TArray<FVertexInstanceID> Inst;
 				Inst.Reserve(NumV);
 				for (uint32 V = 0; V < NumV; ++V)
@@ -508,7 +510,14 @@ namespace BW1Import
 					{
 						continue;
 					}
-					MD.CreateTriangle(Group, { Inst[A], Inst[B], Inst[C] });
+					if (!Groups.Contains(MatIndex))
+					{
+						const FPolygonGroupID Group = MD.CreatePolygonGroup();
+						SlotNames[Group] = *FString::Printf(TEXT("Slot%u"), MatIndex);
+						Groups.Add(MatIndex, Group);
+						GroupMaterials.Add(MatIndex);
+					}
+					MD.CreateTriangle(Groups[MatIndex], { Inst[A], Inst[B], Inst[C] });
 					++Triangles;
 				}
 			}
@@ -535,6 +544,12 @@ namespace BW1Import
 			FMeshNaniteSettings Nanite = SM->GetNaniteSettings();
 			Nanite.bEnabled = bNaniteOk;
 			SM->SetNaniteSettings(Nanite);
+			// A material without triangles has no group, which shifts those after it.
+			for (int32 S = 0; S < GroupMaterials.Num(); ++S)
+			{
+				SM->GetSectionInfoMap().Set(0, S, FMeshSectionInfo(int32(GroupMaterials[S])));
+			}
+			SM->GetOriginalSectionInfoMap().CopyFrom(SM->GetSectionInfoMap());
 			SM->Build(/*bInSilent=*/true);
 			SM->PostEditChange();
 			Save(SM);
