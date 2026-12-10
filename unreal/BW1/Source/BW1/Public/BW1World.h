@@ -9,6 +9,7 @@
 
 class UCameraComponent;
 class UInstancedStaticMeshComponent;
+class UMaterialInterface;
 class UStaticMesh;
 class UTexture2D;
 class UCanvas;
@@ -36,6 +37,13 @@ public:
 	/** Stand-in for objects whose mesh is not in AllMeshes.g3d (creatures, the hand, …). */
 	UPROPERTY(EditAnywhere, Category = "Black & White")
 	TObjectPtr<UStaticMesh> FallbackMesh;
+
+	/**
+	 * Object materials that follow the terrain, for opaque, masked, translucent and
+	 * additive blending (made by the BW1Import commandlet).
+	 */
+	UPROPERTY(EditAnywhere, Category = "Black & White")
+	TArray<TObjectPtr<UMaterialInterface>> MorphMaterials;
 
 	UPROPERTY(VisibleAnywhere, Category = "Black & White")
 	TObjectPtr<UCameraComponent> Camera;
@@ -107,7 +115,8 @@ private:
 	void SetShowOriginal(bool bOn);
 	void ShapeWindow();
 	void UpdateOriginalTexture();
-	UInstancedStaticMeshComponent* ComponentFor(int32 MeshIndex);
+	UInstancedStaticMeshComponent* ComponentFor(int32 Key);
+	void DrapeOverTerrain(UInstancedStaticMeshComponent* Component);
 
 	TUniquePtr<FBW1Bridge> Bridge;
 	TMap<int32, TObjectPtr<UInstancedStaticMeshComponent>> MeshComponents;

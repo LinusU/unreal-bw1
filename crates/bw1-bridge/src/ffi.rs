@@ -34,7 +34,8 @@ pub struct Bw1Entity {
     /// Index in `AllMeshes.g3d`, or -1.
     pub mesh: i32,
     pub object_type: u32,
-    pub _pad: u32,
+    /// Bit 0: draped over the terrain.
+    pub flags: u32,
     /// World-space images of the mesh's local Unreal X, Y and Z axes (scale
     /// included), and its origin in cm.
     pub axis_x: [f32; 3],
@@ -147,7 +148,7 @@ pub unsafe extern "C" fn bw1_poll(h: *mut Handle, out: *mut Bw1Status) -> i32 {
             id: e.id,
             mesh: e.mesh,
             object_type: e.object_type,
-            _pad: 0,
+            flags: e.morph as u32,
             axis_x: ue(c2, 1.0),
             axis_y: ue(c0, 1.0),
             axis_z: ue(c1, 1.0),

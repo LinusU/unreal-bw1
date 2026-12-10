@@ -13,6 +13,7 @@
 #include "Engine/World.h"
 #include "HAL/FileManager.h"
 #include "ImageUtils.h"
+#include "Materials/MaterialInstanceDynamic.h"
 #include "UnrealClient.h"
 #include "GameFramework/PlayerController.h"
 #include "Misc/FileHelper.h"
@@ -20,6 +21,9 @@
 #include "Widgets/SWindow.h"
 
 DEFINE_LOG_CATEGORY_STATIC(LogBW1, Log, All);
+
+/** Component key bit for instances draped over the terrain; the rest is the mesh index. */
+static constexpr int32 MorphKey = 1 << 16;
 
 ABW1World* ABW1World::Active = nullptr;
 
@@ -206,12 +210,13 @@ void ABW1World::ApplyCamera(const FBW1CameraRaw& Cam, float Alpha)
 	Camera->SetFieldOfView(FMath::Lerp(PrevCamera.FovDeg, Cam.FovDeg, Alpha));
 }
 
-UInstancedStaticMeshComponent* ABW1World::ComponentFor(int32 MeshIndex)
+UInstancedStaticMeshComponent* ABW1World::ComponentFor(int32 Key)
 {
-	if (TObjectPtr<UInstancedStaticMeshComponent>* Found = MeshComponents.Find(MeshIndex))
+	if (TObjectPtr<UInstancedStaticMeshComponent>* Found = MeshComponents.Find(Key))
 	{
 		return *Found;
 	}
+	const int32 MeshIndex = Key < 0 ? Key : Key & ~MorphKey;
 	UStaticMesh* Mesh = Meshes.IsValidIndex(MeshIndex) ? Meshes[MeshIndex].Get() : nullptr;
 	if (!Mesh)
 	{
@@ -219,17 +224,53 @@ UInstancedStaticMeshComponent* ABW1World::ComponentFor(int32 MeshIndex)
 	}
 	if (!Mesh)
 	{
-		MeshComponents.Add(MeshIndex, nullptr);
+		MeshComponents.Add(Key, nullptr);
 		return nullptr;
 	}
-	UInstancedStaticMeshComponent* C = NewObject<UInstancedStaticMeshComponent>(this, *FString::Printf(TEXT("Mesh_%d"), MeshIndex));
+	UInstancedStaticMeshComponent* C = NewObject<UInstancedStaticMeshComponent>(this, *FString::Printf(TEXT("Mesh_%d"), Key));
 	C->SetStaticMesh(Mesh);
 	C->SetMobility(EComponentMobility::Movable);
 	C->SetCollisionEnabled(ECollisionEnabled::NoCollision);
 	C->SetupAttachment(RootComponent);
+	if (Key >= 0 && (Key & MorphKey))
+	{
+		DrapeOverTerrain(C);
+	}
 	C->RegisterComponent();
-	MeshComponents.Add(MeshIndex, C);
+	MeshComponents.Add(Key, C);
 	return C;
+}
+
+void ABW1World::DrapeOverTerrain(UInstancedStaticMeshComponent* Component)
+{
+	// The offset can be far larger than the mesh itself.
+	Component->BoundsScale = 3.f;
+	for (int32 Slot = 0; Slot < Component->GetNumMaterials(); ++Slot)
+	{
+		UMaterialInterface* Material = Component->GetMaterial(Slot);
+		if (!Material)
+		{
+			continue;
+		}
+		const EBlendMode Blend = Material->GetBlendMode();
+		const int32 Kind = Blend == BLEND_Masked ? 1 : Blend == BLEND_Translucent ? 2 : Blend == BLEND_Additive ? 3 : 0;
+		if (!MorphMaterials.IsValidIndex(Kind) || !MorphMaterials[Kind])
+		{
+			continue;
+		}
+		UMaterialInstanceDynamic* Draped = UMaterialInstanceDynamic::Create(MorphMaterials[Kind], Component);
+		UTexture* Texture = nullptr;
+		if (Material->GetTextureParameterValue(FHashedMaterialParameterInfo(TEXT("BaseTexture")), Texture) && Texture)
+		{
+			Draped->SetTextureParameterValue(TEXT("BaseTexture"), Texture);
+		}
+		FLinearColor Tint;
+		if (Material->GetVectorParameterValue(FHashedMaterialParameterInfo(TEXT("Tint")), Tint))
+		{
+			Draped->SetVectorParameterValue(TEXT("Tint"), Tint);
+		}
+		Component->SetMaterial(Slot, Draped);
+	}
 }
 
 void ABW1World::ApplyEntities(TConstArrayView<FBW1EntityRaw> Entities)
@@ -242,7 +283,7 @@ void ABW1World::ApplyEntities(TConstArrayView<FBW1EntityRaw> Entities)
 			FPlane(E.AxisY[0], E.AxisY[1], E.AxisY[2], 0.0),
 			FPlane(E.AxisZ[0], E.AxisZ[1], E.AxisZ[2], 0.0),
 			FPlane(E.Origin[0], E.Origin[1], E.Origin[2], 1.0));
-		ByMesh.FindOrAdd(E.Mesh).Add(FTransform(M));
+		ByMesh.FindOrAdd(E.Mesh >= 0 && (E.Flags & 1) ? E.Mesh | MorphKey : E.Mesh).Add(FTransform(M));
 	}
 	for (auto& [MeshIndex, Component] : MeshComponents)
 	{

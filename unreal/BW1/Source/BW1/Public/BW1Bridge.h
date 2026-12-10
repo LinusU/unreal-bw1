@@ -19,7 +19,8 @@ extern "C"
 		uint32 Id;
 		int32 Mesh;
 		uint32 ObjectType;
-		uint32 Pad;
+		/** Bit 0: draped over the terrain. */
+		uint32 Flags;
 		float AxisX[3];
 		float AxisY[3];
 		float AxisZ[3];

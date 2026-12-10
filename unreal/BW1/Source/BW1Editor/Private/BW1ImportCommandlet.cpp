@@ -33,7 +33,9 @@
 #include "Materials/MaterialExpressionScalarParameter.h"
 #include "Materials/MaterialExpressionSingleLayerWaterMaterialOutput.h"
 #include "Materials/MaterialExpressionTextureSampleParameter2D.h"
+#include "Materials/MaterialExpressionTextureObjectParameter.h"
 #include "Materials/MaterialExpressionTime.h"
+#include "Materials/MaterialExpressionTransformPosition.h"
 #include "Materials/MaterialExpressionVectorParameter.h"
 #include "Materials/MaterialExpressionWorldPosition.h"
 #include "Materials/MaterialExpressionLandscapeLayerBlend.h"
@@ -147,8 +149,77 @@ namespace BW1Import
 
 	enum class EObjectBlend { Opaque, Masked, Translucent, Additive };
 
+	/** The island's heights in cm, for materials that follow the terrain. */
+	struct FHeights
+	{
+		UTexture2D* Texture = nullptr;
+		/** Vertices per side and the distance between them. */
+		int32 Size = 0;
+		float Spacing = 0.f;
+	};
+
+	FHeights ImportHeights(const FString& File, const FString& PackagePath, int32 Size, float Spacing, float ScaleZ)
+	{
+		TArray<uint8> Raw;
+		if (!FFileHelper::LoadFileToArray(Raw, *File) || Raw.Num() != Size * Size * 2)
+		{
+			UE_LOG(LogBW1Import, Error, TEXT("Bad heightmap %s"), *File);
+			return {};
+		}
+		const uint16* Values = reinterpret_cast<const uint16*>(Raw.GetData());
+		TArray<float> Cm;
+		Cm.SetNumUninitialized(Size * Size);
+		for (int32 i = 0; i < Cm.Num(); ++i)
+		{
+			Cm[i] = (int32(Values[i]) - 32768) * ScaleZ / 128.f;
+		}
+		UTexture2D* Tex = NewAsset<UTexture2D>(PackagePath, TEXT("T_Height"));
+		Tex->Source.Init(Size, Size, 1, 1, TSF_R32F, reinterpret_cast<const uint8*>(Cm.GetData()));
+		Tex->SRGB = false;
+		Tex->CompressionSettings = TC_SingleFloat;
+		Tex->MipGenSettings = TMGS_NoMipmaps;
+		Tex->NeverStream = true;
+		Tex->AddressX = Tex->AddressY = TA_Clamp;
+		Tex->PostEditChange();
+		Save(Tex);
+		return { Tex, Size, Spacing };
+	}
+
+	/**
+	 * Move every vertex by the ground height under it less the ground height under
+	 * its instance's origin, as the game does for forests and the like.
+	 */
+	void FollowTerrain(UMaterial* M, const FHeights& Heights)
+	{
+		auto* Vertex = Expr<UMaterialExpressionWorldPosition>(M, -900, 600);
+		Vertex->WorldPositionShaderOffset = WPT_ExcludeAllShaderOffsets;
+		auto* Zero = Expr<UMaterialExpressionConstant3Vector>(M, -1200, 750);
+		Zero->Constant = FLinearColor(0.f, 0.f, 0.f);
+		auto* Origin = Expr<UMaterialExpressionTransformPosition>(M, -900, 750);
+		Origin->TransformSourceType = TRANSFORMPOSSOURCE_Instance;
+		Origin->TransformType = TRANSFORMPOSSOURCE_World;
+		Origin->Input.Connect(0, Zero);
+		auto* Map = Expr<UMaterialExpressionTextureObjectParameter>(M, -900, 900);
+		Map->ParameterName = TEXT("Heights");
+		Map->Texture = Heights.Texture;
+		Map->SamplerType = SAMPLERTYPE_LinearGrayscale;
+		auto* Offset = Custom(M, -500, 700,
+			FString::Printf(
+				TEXT("float2 a = (Vertex.xy / %f + 0.5) / %d.0;\n")
+				TEXT("float2 b = (Origin.xy / %f + 0.5) / %d.0;\n")
+				TEXT("float up = Texture2DSampleLevel(Map, MapSampler, a, 0).r - Texture2DSampleLevel(Map, MapSampler, b, 0).r;\n")
+				TEXT("return float3(0, 0, up);"),
+				Heights.Spacing, Heights.Size, Heights.Spacing, Heights.Size),
+			CMOT_Float3, { TEXT("Vertex"), TEXT("Origin"), TEXT("Map") });
+		Offset->Inputs[0].Input.Connect(0, Vertex);
+		Offset->Inputs[1].Input.Connect(0, Origin);
+		Offset->Inputs[2].Input.Connect(0, Map);
+		UMaterialEditingLibrary::ConnectMaterialProperty(Offset, TEXT(""), MP_WorldPositionOffset);
+		M->MaxWorldPositionOffsetDisplacement = 15000.f;
+	}
+
 	/** Master material for game meshes: BaseTexture × Tint. */
-	UMaterial* MakeObjectMaterial(const FString& Name, EObjectBlend Blend)
+	UMaterial* MakeObjectMaterial(const FString& Name, EObjectBlend Blend, const FHeights* Follow = nullptr)
 	{
 		UMaterial* M = NewAsset<UMaterial>(FString(Root) / TEXT("Materials"), Name);
 		M->BlendMode = Blend == EObjectBlend::Opaque ? BLEND_Opaque
@@ -188,6 +259,10 @@ namespace BW1Import
 		else if (Blend == EObjectBlend::Translucent)
 		{
 			UMaterialEditingLibrary::ConnectMaterialProperty(Tex, TEXT("A"), MP_Opacity);
+		}
+		if (Follow)
+		{
+			FollowTerrain(M, *Follow);
 		}
 		UMaterialEditingLibrary::RecompileMaterial(M);
 		Save(M);
@@ -533,6 +608,17 @@ int32 UBW1ImportCommandlet::Main(const FString& Params)
 	const double SeaLevel = Land->GetNumberField(TEXT("sea_level_cm"));
 	const double MapSize = Land->GetNumberField(TEXT("map_size_cm"));
 	const FString LandPath = FString(Root) / LandName;
+	const FHeights Heights = ImportHeights(LandDir / Land->GetStringField(TEXT("heightmap")), LandPath, Size, ScaleXY, ScaleZ);
+	if (!Heights.Texture)
+	{
+		return 1;
+	}
+	const TArray<UMaterial*> Draped = {
+		MakeObjectMaterial(TEXT("M_ObjectDraped"), EObjectBlend::Opaque, &Heights),
+		MakeObjectMaterial(TEXT("M_ObjectMaskedDraped"), EObjectBlend::Masked, &Heights),
+		MakeObjectMaterial(TEXT("M_ObjectTranslucentDraped"), EObjectBlend::Translucent, &Heights),
+		MakeObjectMaterial(TEXT("M_ObjectAdditiveDraped"), EObjectBlend::Additive, &Heights),
+	};
 	UTexture2D* Albedo = ImportTexture(LandDir / Land->GetStringField(TEXT("albedo")), LandPath, TEXT("T_MacroAlbedo"), true);
 	TArray<TPair<FName, UTexture2D*>> Layers;
 	TArray<FString> WeightFiles;
@@ -634,6 +720,11 @@ int32 UBW1ImportCommandlet::Main(const FString& Params)
 	// The game mirror.
 	ABW1World* Mirror = World->SpawnActor<ABW1World>();
 	Mirror->SetActorLabel(TEXT("BlackAndWhite"));
+	Mirror->MorphMaterials.Reset();
+	for (UMaterial* M : Draped)
+	{
+		Mirror->MorphMaterials.Add(M);
+	}
 	Mirror->Meshes.Reset();
 	for (UStaticMesh* M : Meshes)
 	{

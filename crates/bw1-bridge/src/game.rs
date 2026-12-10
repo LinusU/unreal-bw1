@@ -39,6 +39,9 @@ const G3D_FLAGS2: usize = 0x08;
 const G3D_MATRIX: usize = 0x14;
 const G3D_MESH: usize = 0x7C;
 const G3D_SIZE: usize = 0x80;
+/// Vtables of the `LH3DObject` classes whose `IsMorphWithLand` is true: the game
+/// moves their vertices up and down to follow the ground (forests, town centres…).
+const MORPH_VTABLES: [u32; 2] = [0x009A_2E34, 0x009A_2BFC];
 
 #[derive(Clone, Copy, Debug, Default, serde::Serialize)]
 pub struct Camera {
@@ -61,6 +64,8 @@ pub struct Entity {
     /// `p' = m[0..3]*x + m[3..6]*y + m[6..9]*z + m[9..12]` (game space).
     pub matrix: [f32; 12],
     pub object_type: u32,
+    /// Draped over the terrain (see [`MORPH_VTABLES`]).
+    pub morph: bool,
 }
 
 #[derive(Clone, Debug, Default, serde::Serialize)]
@@ -171,6 +176,7 @@ impl Reader {
             for (k, m) in matrix.iter_mut().enumerate() {
                 *m = f32::from_le_bytes(mb[k * 4..k * 4 + 4].try_into().unwrap());
             }
+            let morph = g3d_mem.u32(g).is_some_and(|v| MORPH_VTABLES.contains(&v));
             let mesh_ptr = g3d_mem.u32(g + G3D_MESH as u32).unwrap_or(0);
             let mesh = match self.mesh_index.get(&mesh_ptr) {
                 Some(&m) => m,
@@ -179,7 +185,7 @@ impl Reader {
             let info = obj_mem.u32(o + OBJ_INFO as u32).unwrap_or(0);
             let (object_type, name) = self.info_cache.get(&info).cloned().unwrap_or((u32::MAX, String::new()));
             self.names.entry(object_type).or_insert(name);
-            out.push(Entity { id: o, serial: obj_mem.u32(o + OBJ_SERIAL as u32).unwrap_or(0), mesh, mesh_ptr, matrix, object_type });
+            out.push(Entity { id: o, serial: obj_mem.u32(o + OBJ_SERIAL as u32).unwrap_or(0), mesh, mesh_ptr, matrix, object_type, morph });
         }
         Ok(out)
     }
