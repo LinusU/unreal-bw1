@@ -174,7 +174,12 @@ void ABW1World::Tick(float DeltaSeconds)
 			UE_LOG(LogBW1, Error, TEXT("Bridge stopped: %s"), *Error);
 			Bridge.Reset();
 		}
-		else if (Status.InGame && Status.Frame != LastFrame)
+		else if (!Status.InGame)
+		{
+			// Another land may come next, with its temples elsewhere.
+			ClearEffects();
+		}
+		else if (Status.Frame != LastFrame)
 		{
 			const double Now = FPlatformTime::Seconds();
 			if (LastFrame != 0)
@@ -326,28 +331,49 @@ void ABW1World::ApplyEffects(TConstArrayView<FBW1EntityRaw> Entities)
 	TSet<uint32> Seen;
 	for (const FBW1EntityRaw& E : Entities)
 	{
-		// The game's quest scrolls (AllMeshes.h MSH_I_MINISCROLL_*), plain and active.
+		FVector Origin(E.Origin[0], E.Origin[1], E.Origin[2]);
+		EBW1Effect Kind = EBW1Effect::Sparkle;
 		FLinearColor Color;
-		switch (E.Mesh)
+		const UStaticMesh* Mesh = Meshes.IsValidIndex(E.Mesh) ? Meshes[E.Mesh].Get() : nullptr;
+		// The game's quest scrolls (AllMeshes.h MSH_I_MINISCROLL_*), plain and active.
+		if (E.Mesh == 315 || E.Mesh == 316)
 		{
-			case 315: case 316: Color = FLinearColor(1.f, 0.45f, 0.18f); break; // bronze
-			case 317: case 318: Color = FLinearColor(1.f, 0.68f, 0.2f); break; // gold
-			case 319: case 320: Color = FLinearColor(0.55f, 0.75f, 1.f); break; // silver
-			default: continue;
+			Color = FLinearColor(1.f, 0.45f, 0.18f); // bronze
 		}
-		const FVector Origin(E.Origin[0], E.Origin[1], E.Origin[2]);
+		else if (E.Mesh == 317 || E.Mesh == 318)
+		{
+			Color = FLinearColor(1.f, 0.68f, 0.2f); // gold
+		}
+		else if (E.Mesh == 319 || E.Mesh == 320)
+		{
+			Color = FLinearColor(0.55f, 0.75f, 1.f); // silver
+		}
+		else if (Mesh && Mesh->GetName().Contains(TEXT("temple")))
+		{
+			// The beam rises from the top of the temple. Every temple gets the first
+			// player's red: the game's owner colour is not read yet.
+			Kind = EBW1Effect::Beam;
+			Color = FLinearColor(1.f, 0.07f, 0.05f);
+			Origin.Z += Mesh->GetBoundingBox().Max.Z * 0.9;
+		}
+		else
+		{
+			continue;
+		}
 		Seen.Add(E.Id);
 		TObjectPtr<ABW1Effect>& Effect = Effects.FindOrAdd(E.Id);
 		if (!Effect)
 		{
 			Effect = GetWorld()->SpawnActor<ABW1Effect>(Origin, FRotator::ZeroRotator);
-			Effect->Setup(EBW1Effect::Sparkle, Color);
+			Effect->Setup(Kind, Color);
 		}
 		Effect->SetActorLocation(Origin);
 	}
 	for (auto It = Effects.CreateIterator(); It; ++It)
 	{
-		if (!Seen.Contains(It.Key()))
+		// The game only lists what is in view, but a temple stays put and its beam
+		// shows from far outside it.
+		if (!Seen.Contains(It.Key()) && !(It.Value() && It.Value()->GetKind() == EBW1Effect::Beam))
 		{
 			if (It.Value())
 			{
@@ -356,6 +382,18 @@ void ABW1World::ApplyEffects(TConstArrayView<FBW1EntityRaw> Entities)
 			It.RemoveCurrent();
 		}
 	}
+}
+
+void ABW1World::ClearEffects()
+{
+	for (auto& [Id, Effect] : Effects)
+	{
+		if (Effect)
+		{
+			Effect->Destroy();
+		}
+	}
+	Effects.Empty();
 }
 
 void ABW1World::ApplyEntities(TConstArrayView<FBW1EntityRaw> Entities)
@@ -768,6 +806,7 @@ bool ABW1World::LoadReplay(const FString& Dir)
 		const TSharedPtr<FJsonObject> J = Value->AsObject();
 		FBW1EntityRaw E = {};
 		E.Mesh = int32(J->GetNumberField(TEXT("mesh")));
+		J->TryGetNumberField(TEXT("id"), E.Id);
 		J->TryGetNumberField(TEXT("flags"), E.Flags);
 		J->TryGetNumberField(TEXT("sink"), E.Sink);
 		Numbers(J, TEXT("origin"), E.Origin, 3);

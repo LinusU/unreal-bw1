@@ -476,6 +476,58 @@ namespace BW1Import
 		Save(M);
 	}
 
+	/**
+	 * A shaft of light on a cylinder: bright down the middle and fading to its edges,
+	 * with streaks and pulses of energy travelling up it.
+	 */
+	void MakeBeamMaterial()
+	{
+		UMaterial* M = NewGlowMaterial(TEXT("M_FxBeam"));
+		M->TwoSided = false;
+
+		auto Scalar = [M](const TCHAR* Name, float Default, int32 Y)
+		{
+			auto* P = Expr<UMaterialExpressionScalarParameter>(M, -900, Y);
+			P->ParameterName = Name;
+			P->DefaultValue = Default;
+			return P;
+		};
+		auto* Color = Expr<UMaterialExpressionVectorParameter>(M, -900, -300);
+		Color->ParameterName = TEXT("Color");
+		Color->DefaultValue = FLinearColor(1.f, 0.07f, 0.05f);
+		auto* Intensity = Scalar(TEXT("Intensity"), 4.f, -150);
+		auto* Sharpness = Scalar(TEXT("Sharpness"), 3.f, -80);
+		auto* Length = Scalar(TEXT("Length"), 100000.f, -10);
+		auto* Base = Scalar(TEXT("Base"), 0.f, 60);
+		auto* WorldPos = Expr<UMaterialExpressionWorldPosition>(M, -900, 150);
+		auto* Normal = Expr<UMaterialExpressionPixelNormalWS>(M, -900, 250);
+		auto* View = Expr<UMaterialExpressionCameraVectorWS>(M, -900, 320);
+		auto* Time = Expr<UMaterialExpressionTime>(M, -900, 390);
+
+		auto* Glow = Custom(M, -400, 0,
+			TEXT("float h = WorldPos.z - Base;\n")
+			TEXT("float2 n = normalize(Normal.xy + 1e-5);\n")
+			// Measured in the ground plane, so the profile holds from above too.
+			TEXT("float facing = abs(dot(n, normalize(View.xy + 1e-5))) * step(abs(Normal.z), 0.5);\n")
+			TEXT("float soft = pow(saturate(facing), Sharpness);\n")
+			TEXT("float a = atan2(n.y, n.x);\n")
+			TEXT("float streak = 0.7 + 0.3 * sin(a * 3.0 + h * 0.0016 - T * 2.4) * sin(a * 5.0 - h * 0.0007 - T * 1.1);\n")
+			TEXT("float pulse = pow(0.5 + 0.5 * sin(h * 0.0011 - T * 2.6), 14.0);\n")
+			TEXT("float fade = smoothstep(0.0, 600.0, h) * (1.0 - smoothstep(Length * 0.25, Length, h));\n")
+			TEXT("float3 hot = lerp(Color, float3(1, 1, 1), 0.35 * pow(saturate(facing), 12.0));\n")
+			TEXT("return hot * Intensity * soft * (streak + 0.8 * pulse) * fade;"),
+			CMOT_Float3, { TEXT("Color"), TEXT("Intensity"), TEXT("Sharpness"), TEXT("Length"), TEXT("Base"), TEXT("WorldPos"),
+				TEXT("Normal"), TEXT("View"), TEXT("T") });
+		UMaterialExpression* const Inputs[] = { Color, Intensity, Sharpness, Length, Base, WorldPos, Normal, View, Time };
+		for (int32 i = 0; i < UE_ARRAY_COUNT(Inputs); ++i)
+		{
+			Glow->Inputs[i].Input.Connect(0, Inputs[i]);
+		}
+		UMaterialEditingLibrary::ConnectMaterialProperty(Glow, TEXT(""), MP_EmissiveColor);
+		UMaterialEditingLibrary::RecompileMaterial(M);
+		Save(M);
+	}
+
 	struct FMaterialKey
 	{
 		FString Texture;
@@ -688,6 +740,7 @@ int32 UBW1ImportCommandlet::Main(const FString& Params)
 	Imp.Masters[int32(EObjectBlend::Additive)] = MakeObjectMaterial(TEXT("M_ObjectAdditive"), EObjectBlend::Additive);
 	UMaterial* Water = MakeWaterMaterial();
 	MakeMoteMaterial();
+	MakeBeamMaterial();
 
 	// Meshes.
 	TArray<UStaticMesh*> Meshes;

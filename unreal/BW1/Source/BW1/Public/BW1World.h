@@ -141,6 +141,7 @@ private:
 	void ApplyEntities(TConstArrayView<FBW1EntityRaw> Entities);
 	/** Spawn, move and remove the glows that belong to some of these entities. */
 	void ApplyEffects(TConstArrayView<FBW1EntityRaw> Entities);
+	void ClearEffects();
 	void ForwardMouse();
 	void SetShowOriginal(bool bOn);
 	void ShapeWindow();

@@ -9,6 +9,8 @@ namespace
 {
 	// Made by the BW1Import commandlet.
 	const TCHAR* MoteMaterial = TEXT("/Game/Imported/Materials/M_FxMote.M_FxMote");
+	const TCHAR* BeamMaterial = TEXT("/Game/Imported/Materials/M_FxBeam.M_FxBeam");
+	const TCHAR* CylinderMesh = TEXT("/Engine/BasicShapes/Cylinder.Cylinder");
 	const TCHAR* SphereMesh = TEXT("/Engine/BasicShapes/Sphere.Sphere");
 	/** The engine's basic shapes are 100 cm across. */
 	constexpr float ShapeSize = 100.f;
@@ -23,18 +25,60 @@ ABW1Effect::ABW1Effect()
 void ABW1Effect::Setup(EBW1Effect InKind, const FLinearColor& Color)
 {
 	Kind = InKind;
-	AddMotes(70, Color, 80.f, 110.f, 1300.f, 12.f, 4.f);
+	if (Kind == EBW1Effect::Sparkle)
+	{
+		AddMotes(70, Color, 80.f, 110.f, 1300.f, 12.f, 4.f);
+		AddLight(Color, 40.f, 900.f, 150.f, 1.f);
+		return;
+	}
+	constexpr float Length = 120000.f;
+	// A thin hot core inside a wide, faint halo, with sparks winding up around both.
+	AddShaft(Color, 130.f, Length, 9.f, 6.f);
+	AddShaft(Color, 600.f, Length, 1.1f, 2.5f);
+	AddMotes(220, Color, 0.f, 750.f, 9000.f, 28.f, 7.f);
+	AddLight(Color, 1300.f, 5000.f, 500.f, 6.f);
+}
 
+void ABW1Effect::AddShaft(const FLinearColor& Color, float Radius, float Length, float Intensity, float Sharpness)
+{
+	UStaticMesh* Cylinder = LoadObject<UStaticMesh>(nullptr, CylinderMesh);
+	UMaterialInterface* Material = LoadObject<UMaterialInterface>(nullptr, BeamMaterial);
+	if (!Cylinder || !Material)
+	{
+		return;
+	}
+	UStaticMeshComponent* Shaft = NewObject<UStaticMeshComponent>(this);
+	Shaft->SetupAttachment(GetRootComponent());
+	Shaft->SetMobility(EComponentMobility::Movable);
+	Shaft->SetStaticMesh(Cylinder);
+	Shaft->SetCastShadow(false);
+	Shaft->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+	Shaft->SetRelativeLocation(FVector(0.0, 0.0, Length * 0.5));
+	Shaft->SetRelativeScale3D(FVector(Radius * 2.f / ShapeSize, Radius * 2.f / ShapeSize, Length / ShapeSize));
+	UMaterialInstanceDynamic* Instance = UMaterialInstanceDynamic::Create(Material, Shaft);
+	Instance->SetVectorParameterValue(TEXT("Color"), Color);
+	Instance->SetScalarParameterValue(TEXT("Intensity"), Intensity);
+	Instance->SetScalarParameterValue(TEXT("Sharpness"), Sharpness);
+	Instance->SetScalarParameterValue(TEXT("Length"), Length);
+	Instance->SetScalarParameterValue(TEXT("Base"), float(GetActorLocation().Z));
+	Shaft->SetMaterial(0, Instance);
+	Shaft->RegisterComponent();
+}
+
+void ABW1Effect::AddLight(const FLinearColor& Color, float Candelas, float Radius, float Z, float Haze)
+{
 	Light = NewObject<UPointLightComponent>(this);
 	Light->SetupAttachment(GetRootComponent());
 	Light->SetMobility(EComponentMobility::Movable);
 	Light->SetIntensityUnits(ELightUnits::Candelas);
-	LightIntensity = 40.f;
-	Light->SetIntensity(LightIntensity);
+	LightIntensity = Candelas;
+	Light->SetIntensity(Candelas);
 	Light->SetLightColor(Color);
-	Light->SetAttenuationRadius(900.f);
+	Light->SetAttenuationRadius(Radius);
 	Light->SetCastShadows(false);
-	Light->SetRelativeLocation(FVector(0.0, 0.0, 150.0));
+	// How strongly the light shows in the haze around it.
+	Light->SetVolumetricScatteringIntensity(Haze);
+	Light->SetRelativeLocation(FVector(0.0, 0.0, Z));
 	Light->RegisterComponent();
 }
 

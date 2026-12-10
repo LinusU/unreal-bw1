@@ -14,6 +14,8 @@ enum class EBW1Effect : uint8
 {
 	/** Motes drifting up from a quest scroll. */
 	Sparkle,
+	/** A temple's pillar of light, in its god's colour, reaching into the sky. */
+	Beam,
 };
 
 UCLASS()
@@ -29,9 +31,14 @@ public:
 
 	virtual void Tick(float DeltaSeconds) override;
 
+	EBW1Effect GetKind() const { return Kind; }
+
 private:
 	/** Motes that spiral up from `Base` and fade out, `Height` above it. */
 	void AddMotes(int32 Count, const FLinearColor& Color, float Base, float Radius, float Height, float Size, float Period);
+	/** An upright, soft-edged cylinder of flowing light. */
+	void AddShaft(const FLinearColor& Color, float Radius, float Length, float Intensity, float Sharpness);
+	void AddLight(const FLinearColor& Color, float Candelas, float Radius, float Z, float Haze);
 
 	UPROPERTY(Transient)
 	TObjectPtr<UPointLightComponent> Light;
