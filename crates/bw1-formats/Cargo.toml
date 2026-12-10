@@ -1,0 +1,9 @@
+[package]
+name = "bw1-formats"
+version.workspace = true
+edition.workspace = true
+description = "Readers for Black & White data files: LND landscapes, LiOnHeAd packs, L3D meshes"
+
+[dependencies]
+anyhow.workspace = true
+texpresso.workspace = true

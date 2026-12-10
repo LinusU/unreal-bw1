@@ -1,0 +1,18 @@
+[package]
+name = "bw1-tool"
+version.workspace = true
+edition.workspace = true
+description = "Converts Black & White data for the Unreal renderer and probes a running game"
+
+[[bin]]
+name = "bw1"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+flate2.workspace = true
+png.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+bw1-formats.workspace = true
+bw1-bridge.workspace = true

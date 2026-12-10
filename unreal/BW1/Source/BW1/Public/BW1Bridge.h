@@ -1,0 +1,92 @@
+// Loads the Rust bridge library (crates/bw1-bridge) that runs Black & White in
+// Drydock, and wraps its C ABI. Layouts here must match crates/bw1-bridge/src/ffi.rs.
+#pragma once
+
+#include "CoreMinimal.h"
+
+extern "C"
+{
+	struct FBW1CameraRaw
+	{
+		float Eye[3];
+		float Focus[3];
+		float FovDeg;
+		float NearCm;
+	};
+
+	struct FBW1EntityRaw
+	{
+		uint32 Id;
+		int32 Mesh;
+		uint32 ObjectType;
+		uint32 Pad;
+		float AxisX[3];
+		float AxisY[3];
+		float AxisZ[3];
+		float Origin[3];
+	};
+
+	struct FBW1StatusRaw
+	{
+		uint64 Frame;
+		double VirtualSeconds;
+		double Speed;
+		uint32 EntityCount;
+		uint32 InGame;
+		FBW1CameraRaw Camera;
+	};
+}
+
+enum class EBW1Poll
+{
+	Running,
+	/** The game quit by itself (its own Quit menu). */
+	Exited,
+	/** The bridge thread failed; see GetError. */
+	Failed,
+};
+
+/** One running game. Not thread safe: use from the game thread. */
+class BW1_API FBW1Bridge
+{
+public:
+	~FBW1Bridge();
+
+	/** Load the library and start the game described by the JSON config. */
+	static TUniquePtr<FBW1Bridge> Start(const FString& LibraryPath, const FString& ConfigJson, FString& OutError);
+
+	/** Fetch the newest snapshot. */
+	EBW1Poll Poll(FBW1StatusRaw& OutStatus, TConstArrayView<FBW1EntityRaw>& OutEntities);
+	FString GetError() const;
+
+	void MouseMove(float U, float V, float Aspect);
+	void MouseButton(uint32 Button, bool bDown);
+	void Wheel(int32 Delta);
+	void Key(uint32 VirtualKey, bool bDown);
+
+	/** Capture the game's own frames (needed only while they are shown). */
+	void SetOriginal(bool bOn);
+	/** The game's newest own frame (RGBA8, valid until the next call), or null. */
+	const uint8* Frame(uint32& OutWidth, uint32& OutHeight, uint64& OutSerial);
+
+private:
+	FBW1Bridge() = default;
+
+	void* Library = nullptr;
+	void* Handle = nullptr;
+
+	void* (*StartFn)(const char*) = nullptr;
+	void (*StopFn)(void*) = nullptr;
+	const char* (*LastErrorFn)() = nullptr;
+	int32 (*PollFn)(void*, FBW1StatusRaw*) = nullptr;
+	const FBW1EntityRaw* (*EntitiesFn)(void*) = nullptr;
+	void (*MouseMoveFn)(void*, float, float, float) = nullptr;
+	void (*MouseButtonFn)(void*, uint32, int32) = nullptr;
+	void (*WheelFn)(void*, int32) = nullptr;
+	void (*KeyFn)(void*, uint32, int32) = nullptr;
+	void (*SetOriginalFn)(void*, int32) = nullptr;
+	const uint8* (*FrameFn)(void*, uint32*, uint32*, uint64*) = nullptr;
+};
+
+/** Windows virtual-key code for an Unreal key, or 0 if the game has no equivalent. */
+BW1_API uint32 BW1VirtualKeyFor(const FKey& Key);

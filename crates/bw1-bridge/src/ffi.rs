@@ -1,0 +1,313 @@
+//! C ABI used by the Unreal plugin (see `unreal/BW1/Source/BW1/Public/BW1Bridge.h`).
+//!
+//! All positions handed out are in Unreal space: centimetres, `(X, Y, Z) = (z, x, y)`
+//! of the game's left-handed Y-up metres. That cyclic permutation keeps handedness,
+//! so rotations carry over without mirroring.
+
+use crate::runner::Runner;
+use crate::session::Config;
+use serde_json::json;
+use std::ffi::{CStr, CString, c_char};
+use std::sync::Mutex;
+
+static LAST_ERROR: Mutex<Option<CString>> = Mutex::new(None);
+
+fn set_error(e: impl std::fmt::Display) {
+    *LAST_ERROR.lock().unwrap() = CString::new(e.to_string()).ok();
+}
+
+#[repr(C)]
+#[derive(Default)]
+pub struct Bw1Camera {
+    pub eye: [f32; 3],
+    pub focus: [f32; 3],
+    /// Horizontal field of view in degrees (the game's projection is 4:3).
+    pub fov_deg: f32,
+    pub near_cm: f32,
+}
+
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+pub struct Bw1Entity {
+    /// Guest address of the object: stable for its lifetime.
+    pub id: u32,
+    /// Index in `AllMeshes.g3d`, or -1.
+    pub mesh: i32,
+    pub object_type: u32,
+    pub _pad: u32,
+    /// World-space images of the mesh's local Unreal X, Y and Z axes (scale
+    /// included), and its origin in cm.
+    pub axis_x: [f32; 3],
+    pub axis_y: [f32; 3],
+    pub axis_z: [f32; 3],
+    pub origin: [f32; 3],
+}
+
+#[repr(C)]
+#[derive(Default)]
+pub struct Bw1Status {
+    pub frame: u64,
+    pub virtual_s: f64,
+    /// Guest seconds per wall second.
+    pub speed: f64,
+    pub entity_count: u32,
+    pub in_game: u32,
+    pub camera: Bw1Camera,
+}
+
+pub struct Handle {
+    runner: Runner,
+    entities: Vec<Bw1Entity>,
+    frame: Option<std::sync::Arc<crate::session::Frame>>,
+}
+
+fn ue(v: [f32; 3], s: f32) -> [f32; 3] {
+    [v[2] * s, v[0] * s, v[1] * s]
+}
+
+/// Start the game. `config_json` is a [`Config`] as JSON. Returns null on failure
+/// (see [`bw1_last_error`]).
+///
+/// # Safety
+/// `config_json` must be a valid NUL-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bw1_start(config_json: *const c_char) -> *mut Handle {
+    let text = unsafe { CStr::from_ptr(config_json) }.to_string_lossy();
+    match serde_json::from_str::<Config>(&text) {
+        Ok(cfg) => Box::into_raw(Box::new(Handle { runner: Runner::start(cfg), entities: Vec::new(), frame: None })),
+        Err(e) => {
+            set_error(format!("bad config: {e}"));
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// # Safety
+/// `h` must come from [`bw1_start`] and not be used afterwards.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bw1_stop(h: *mut Handle) {
+    if !h.is_null() {
+        drop(unsafe { Box::from_raw(h) });
+    }
+}
+
+/// The last error (start failure or the bridge thread's fatal error), or null.
+/// The pointer stays valid until the next call into this library.
+#[unsafe(no_mangle)]
+pub extern "C" fn bw1_last_error() -> *const c_char {
+    LAST_ERROR.lock().unwrap().as_ref().map_or(std::ptr::null(), |s| s.as_ptr())
+}
+
+/// Copy the newest snapshot. Entities are then available through
+/// [`bw1_entities`] until the next poll. Returns 0 if the bridge thread failed, 2
+/// once the game has exited (by itself, e.g. from its Quit menu), else 1.
+///
+/// # Safety
+/// `h` from [`bw1_start`]; `out` valid for writes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bw1_poll(h: *mut Handle, out: *mut Bw1Status) -> i32 {
+    let h = unsafe { &mut *h };
+    let out = unsafe { &mut *out };
+    let sh = h.runner.shared();
+    if let Some(e) = &sh.error {
+        set_error(e);
+        return 0;
+    }
+    out.speed = sh.speed;
+    if let Some(ended) = sh.ended {
+        if ended.is_none() {
+            set_error(sh.error.as_deref().unwrap_or("the game halted"));
+            return 0;
+        }
+        return 2;
+    }
+    let Some(snap) = sh.snapshot.clone() else {
+        out.in_game = 0;
+        return 1;
+    };
+    drop(sh);
+    out.frame = snap.frame;
+    out.virtual_s = snap.virtual_s;
+    out.in_game = (!snap.land.is_empty()) as u32;
+    out.camera = Bw1Camera {
+        eye: ue(snap.camera.eye, 100.0),
+        focus: ue(snap.camera.focus, 100.0),
+        fov_deg: snap.camera.fov.to_degrees(),
+        near_cm: snap.camera.near * 100.0,
+    };
+    h.entities.clear();
+    for e in &snap.entities {
+        let m = &e.matrix;
+        // Game local axis images: c0 (x), c1 (y), c2 (z). Unreal local X is game z,
+        // Y is game x, Z is game y.
+        let c0 = [m[0], m[1], m[2]];
+        let c1 = [m[3], m[4], m[5]];
+        let c2 = [m[6], m[7], m[8]];
+        h.entities.push(Bw1Entity {
+            id: e.id,
+            mesh: e.mesh,
+            object_type: e.object_type,
+            _pad: 0,
+            axis_x: ue(c2, 1.0),
+            axis_y: ue(c0, 1.0),
+            axis_z: ue(c1, 1.0),
+            origin: ue([m[9], m[10], m[11]], 100.0),
+        });
+    }
+    out.entity_count = h.entities.len() as u32;
+    1
+}
+
+/// Pointer to the entities copied by the last [`bw1_poll`].
+///
+/// # Safety
+/// `h` from [`bw1_start`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bw1_entities(h: *mut Handle) -> *const Bw1Entity {
+    unsafe { &*h }.entities.as_ptr()
+}
+
+/// Turn capturing the game's own frames on or off (see [`bw1_frame`]).
+///
+/// # Safety
+/// `h` from [`bw1_start`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bw1_set_original(h: *mut Handle, on: i32) {
+    unsafe { &*h }.runner.set_original(on != 0);
+}
+
+/// The game's newest own frame as tightly packed RGBA8, or null if there is none
+/// yet. Writes its size and a serial that changes with every new frame. The pixels
+/// stay valid until the next call.
+///
+/// # Safety
+/// `h` from [`bw1_start`]; the out pointers valid for writes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bw1_frame(h: *mut Handle, width: *mut u32, height: *mut u32, serial: *mut u64) -> *const u8 {
+    let h = unsafe { &mut *h };
+    let sh = h.runner.shared();
+    h.frame = sh.frame.clone();
+    unsafe { *serial = sh.frame_serial };
+    drop(sh);
+    match &h.frame {
+        Some(f) => {
+            unsafe {
+                *width = f.width;
+                *height = f.height;
+            }
+            f.rgba.as_ptr()
+        }
+        None => std::ptr::null(),
+    }
+}
+
+/// Move the game's mouse to the point under a viewport position. `u`, `v` are in
+/// 0..1 from the top left of a viewport with aspect ratio `aspect` (width/height)
+/// that renders with the same horizontal FOV as the game.
+///
+/// # Safety
+/// `h` from [`bw1_start`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bw1_mouse_move(h: *mut Handle, u: f32, v: f32, aspect: f32) {
+    let h = unsafe { &*h };
+    let (w, hh) = h.runner.shared().screen;
+    let (x, y) = viewport_to_game(u, v, aspect, w as f32, hh as f32);
+    h.runner.send(json!({ "type": "mouse_move", "x": x, "y": y }));
+}
+
+pub fn viewport_to_game(u: f32, v: f32, aspect: f32, w: f32, h: f32) -> (i32, i32) {
+    // Same horizontal extent; vertical NDC scales by (4/3) / aspect.
+    let y_ndc = (1.0 - 2.0 * v) * (4.0 / 3.0) / aspect.max(0.1);
+    let x = (u.clamp(0.0, 1.0) * w).round() as i32;
+    let y = ((1.0 - y_ndc) * 0.5 * h).round().clamp(0.0, h - 1.0) as i32;
+    (x.min(w as i32 - 1), y)
+}
+
+/// `button`: 0 left, 1 right, 2 middle.
+///
+/// # Safety
+/// `h` from [`bw1_start`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bw1_mouse_button(h: *mut Handle, button: u32, down: i32) {
+    unsafe { &*h }.runner.send(json!({ "type": "mouse_button", "button": button, "down": down != 0 }));
+}
+
+/// Wheel movement in Windows units (120 per notch, positive away from the user).
+///
+/// # Safety
+/// `h` from [`bw1_start`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bw1_wheel(h: *mut Handle, delta: i32) {
+    unsafe { &*h }.runner.send(json!({ "type": "wheel", "delta": delta }));
+}
+
+/// A Windows virtual-key code going down or up.
+///
+/// # Safety
+/// `h` from [`bw1_start`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bw1_key(h: *mut Handle, vk: u32, down: i32) {
+    let (scan, extended) = scan_code(vk);
+    unsafe { &*h }.runner.send(json!({ "type": "key", "vk": vk, "scan": scan, "extended": extended, "down": down != 0 }));
+}
+
+/// Set-1 scan code for a virtual key (DirectInput keyboards report these).
+fn scan_code(vk: u32) -> (u32, bool) {
+    const LETTERS: [u32; 26] = [
+        0x1e, 0x30, 0x2e, 0x20, 0x12, 0x21, 0x22, 0x23, 0x17, 0x24, 0x25, 0x26, 0x32, 0x31, 0x18, 0x19, 0x10, 0x13, 0x1f,
+        0x14, 0x16, 0x2f, 0x11, 0x2d, 0x15, 0x2c,
+    ];
+    match vk {
+        0x41..=0x5a => (LETTERS[(vk - 0x41) as usize], false),
+        0x31..=0x39 => (vk - 0x31 + 2, false),
+        0x30 => (0x0b, false),
+        0x70..=0x79 => (vk - 0x70 + 0x3b, false), // F1–F10
+        0x7a => (0x57, false),
+        0x7b => (0x58, false),
+        0x1b => (0x01, false),
+        0x0d => (0x1c, false),
+        0x20 => (0x39, false),
+        0x09 => (0x0f, false),
+        0x08 => (0x0e, false),
+        0x10 | 0xa0 => (0x2a, false),
+        0xa1 => (0x36, false),
+        0x11 | 0xa2 => (0x1d, false),
+        0xa3 => (0x1d, true),
+        0x12 | 0xa4 => (0x38, false),
+        0xa5 => (0x38, true),
+        0x25 => (0x4b, true),
+        0x26 => (0x48, true),
+        0x27 => (0x4d, true),
+        0x28 => (0x50, true),
+        0x24 => (0x47, true),
+        0x23 => (0x4f, true),
+        0x21 => (0x49, true),
+        0x22 => (0x51, true),
+        0x2d => (0x52, true),
+        0x2e => (0x53, true),
+        0x60..=0x69 => ([0x52, 0x4f, 0x50, 0x51, 0x4b, 0x4c, 0x4d, 0x47, 0x48, 0x49][(vk - 0x60) as usize], false),
+        0xbb => (0x0d, false), // =+
+        0xbd => (0x0c, false), // -_
+        0xbc => (0x33, false),
+        0xbe => (0x34, false),
+        _ => (0, false),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn viewport_mapping_matches_game_at_4_3() {
+        assert_eq!(viewport_to_game(0.5, 0.5, 4.0 / 3.0, 800.0, 600.0), (400, 300));
+        assert_eq!(viewport_to_game(0.0, 0.0, 4.0 / 3.0, 800.0, 600.0), (0, 0));
+    }
+
+    #[test]
+    fn widescreen_viewport_is_a_vertical_crop_of_the_game() {
+        // A 16:9 view with the same horizontal FOV sees 3/4 of the game's height.
+        let (_, top) = viewport_to_game(0.5, 0.0, 16.0 / 9.0, 800.0, 600.0);
+        assert_eq!(top, 75);
+    }
+}

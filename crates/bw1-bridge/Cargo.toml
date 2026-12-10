@@ -1,0 +1,15 @@
+[package]
+name = "bw1-bridge"
+version.workspace = true
+edition.workspace = true
+description = "Runs Black & White in Drydock and exposes its camera, objects and input"
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+anyhow.workspace = true
+png.workspace = true
+bw1-formats.workspace = true
+serde.workspace = true
+serde_json.workspace = true

@@ -1,0 +1,256 @@
+//! Reads Black & White v1.20 (`runblack.exe` as decrypted for bw1-decomp,
+//! BW1W120) state out of guest memory.
+//!
+//! Addresses and offsets come from the bw1-decomp symbols and disassembly of that
+//! executable (image base 0x400000, not relocated). World space is the game's:
+//! metres, Y up, left-handed.
+
+use crate::drydock::Drydock;
+use anyhow::Result;
+use std::collections::HashMap;
+
+/// `LH3DCamera` static: pos f32[3], foc f32[3], fov (horizontal, radians).
+const CAMERA: u32 = 0x00EA_1DB8;
+/// Camera near plane (dynamic).
+const CAMERA_NEAR: u32 = 0x00E8_39E0;
+/// `LH3DMesh::MeshPack` → { s32 count, LH3DMesh* meshes[] }.
+const MESH_PACK: u32 = 0x00E9_FE34;
+const MESH_PACK_MAX: usize = 704;
+/// Per-frame draw list built by `GLandscape::PreDraw`.
+const DRAW_OBJECTS: u32 = 0x00D1_D28C;
+const DRAW_OBJECT_ACTIVE: u32 = 0x00D1_A3AC;
+const DRAW_OBJECT_COUNT: u32 = 0x00D2_0198;
+const DRAW_OBJECT_MAX: usize = 3000;
+/// `GGame*`.
+const GAME: u32 = 0x00D0_195C;
+/// `GLandscape::Filename`.
+const LAND_FILENAME: u32 = 0x00D9_9580;
+
+// Object
+const OBJ_INFO: usize = 0x28;
+const OBJ_SERIAL: usize = 0x3C;
+const OBJ_3D: usize = 0x40;
+const OBJ_SIZE: usize = 0x54;
+// GObjectInfo
+const INFO_TYPE: usize = 0x10;
+const INFO_NAME: usize = 0x18;
+// Game3DObject / LH3DObject
+const G3D_FLAGS2: usize = 0x08;
+const G3D_MATRIX: usize = 0x14;
+const G3D_MESH: usize = 0x7C;
+const G3D_SIZE: usize = 0x80;
+
+#[derive(Clone, Copy, Debug, Default, serde::Serialize)]
+pub struct Camera {
+    pub eye: [f32; 3],
+    pub focus: [f32; 3],
+    /// Horizontal field of view, radians. The game's projection is fixed at 4:3.
+    pub fov: f32,
+    pub near: f32,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct Entity {
+    /// Guest address of the `Object` (stable while it lives).
+    pub id: u32,
+    pub serial: u32,
+    /// Index into `AllMeshes.g3d`, or -1 if the mesh is not one of the pack's.
+    pub mesh: i32,
+    /// Guest address of the object's `LH3DMesh`.
+    pub mesh_ptr: u32,
+    /// `p' = m[0..3]*x + m[3..6]*y + m[6..9]*z + m[9..12]` (game space).
+    pub matrix: [f32; 12],
+    pub object_type: u32,
+}
+
+#[derive(Clone, Debug, Default, serde::Serialize)]
+pub struct Snapshot {
+    pub virtual_s: f64,
+    pub frame: u64,
+    pub land: String,
+    pub camera: Camera,
+    pub entities: Vec<Entity>,
+}
+
+/// State that only needs reading once per loaded level.
+#[derive(Default)]
+pub struct Reader {
+    /// Mesh pointer → mesh index (the pack's, then any resolved by signature; -1 for
+    /// meshes we could not identify, so each is only tried once).
+    mesh_index: HashMap<u32, i32>,
+    /// [`bw1_formats::l3d::Mesh::signature`] → mesh index, for meshes the game loads
+    /// from their own files (temple, creatures, intro family).
+    pub signatures: HashMap<String, i32>,
+    info_cache: HashMap<u32, (u32, String)>,
+    pub names: HashMap<u32, String>,
+}
+
+impl Reader {
+    pub fn camera(dd: &mut Drydock) -> Result<Camera> {
+        let b = dd.read(CAMERA, 0x1C)?;
+        let f = |i: usize| f32::from_le_bytes(b[i * 4..i * 4 + 4].try_into().unwrap());
+        let near = f32::from_le_bytes(dd.read(CAMERA_NEAR, 4)?[..4].try_into().unwrap());
+        Ok(Camera { eye: [f(0), f(1), f(2)], focus: [f(3), f(4), f(5)], fov: f(6), near })
+    }
+
+    pub fn in_game(dd: &mut Drydock) -> Result<bool> {
+        Ok(dd.read_u32(GAME)? != 0 && dd.read_u32(MESH_PACK)? != 0)
+    }
+
+    pub fn land_filename(dd: &mut Drydock) -> Result<String> {
+        let b = dd.read(LAND_FILENAME, 260)?;
+        let end = b.iter().position(|&c| c == 0).unwrap_or(b.len());
+        Ok(String::from_utf8_lossy(&b[..end]).into_owned())
+    }
+
+    fn load_mesh_pack(&mut self, dd: &mut Drydock) -> Result<()> {
+        let pack = dd.read_u32(MESH_PACK)?;
+        if pack == 0 {
+            return Ok(());
+        }
+        let b = dd.read(pack, 4 + 4 * MESH_PACK_MAX)?;
+        let count = (i32::from_le_bytes(b[..4].try_into().unwrap()).max(0) as usize).min(MESH_PACK_MAX);
+        self.mesh_index.clear();
+        for i in 0..count {
+            let p = u32::from_le_bytes(b[4 + i * 4..8 + i * 4].try_into().unwrap());
+            if p != 0 {
+                self.mesh_index.entry(p).or_insert(i as i32);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn entities(&mut self, dd: &mut Drydock) -> Result<Vec<Entity>> {
+        if self.mesh_index.is_empty() {
+            self.load_mesh_pack(dd)?;
+        }
+        let count = (dd.read_u32(DRAW_OBJECT_COUNT)? as usize).min(DRAW_OBJECT_MAX);
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let ptrs = words(&dd.read(DRAW_OBJECTS, count * 4)?);
+        let active = words(&dd.read(DRAW_OBJECT_ACTIVE, count * 4)?);
+        let objects: Vec<u32> = ptrs.iter().zip(&active).filter(|(p, a)| **p != 0 && **a != 0).map(|(p, _)| *p).collect();
+
+        let obj_mem = Gather::read(dd, objects.iter().map(|&p| (p, OBJ_SIZE)))?;
+        let mut g3d_ptrs = Vec::with_capacity(objects.len());
+        for &o in &objects {
+            g3d_ptrs.push(obj_mem.u32(o + OBJ_3D as u32).unwrap_or(0));
+        }
+        let g3d_mem = Gather::read(dd, g3d_ptrs.iter().filter(|p| **p != 0).map(|&p| (p, G3D_SIZE)))?;
+
+        // Object infos are static tables: read new ones only.
+        let new_infos: Vec<u32> = objects
+            .iter()
+            .filter_map(|&o| obj_mem.u32(o + OBJ_INFO as u32))
+            .filter(|i| *i != 0 && !self.info_cache.contains_key(i))
+            .collect();
+        if !new_infos.is_empty() {
+            let info_mem = Gather::read(dd, new_infos.iter().map(|&p| (p, INFO_NAME + 0x30)))?;
+            for i in new_infos {
+                let ty = info_mem.u32(i + INFO_TYPE as u32).unwrap_or(u32::MAX);
+                let name = info_mem
+                    .bytes(i + INFO_NAME as u32, 0x30)
+                    .map(|b| String::from_utf8_lossy(&b[..b.iter().position(|&c| c == 0).unwrap_or(b.len())]).into_owned())
+                    .unwrap_or_default();
+                self.info_cache.insert(i, (ty, name));
+            }
+        }
+
+        let mut out = Vec::with_capacity(objects.len());
+        for (&o, &g) in objects.iter().zip(&g3d_ptrs) {
+            if g == 0 {
+                continue;
+            }
+            let Some(flags2) = g3d_mem.u32(g + G3D_FLAGS2 as u32) else { continue };
+            if (flags2 >> 4) & 1 != 0 {
+                continue; // DontDraw
+            }
+            let Some(mb) = g3d_mem.bytes(g + G3D_MATRIX as u32, 48) else { continue };
+            let mut matrix = [0f32; 12];
+            for (k, m) in matrix.iter_mut().enumerate() {
+                *m = f32::from_le_bytes(mb[k * 4..k * 4 + 4].try_into().unwrap());
+            }
+            let mesh_ptr = g3d_mem.u32(g + G3D_MESH as u32).unwrap_or(0);
+            let mesh = match self.mesh_index.get(&mesh_ptr) {
+                Some(&m) => m,
+                None => self.identify(dd, mesh_ptr),
+            };
+            let info = obj_mem.u32(o + OBJ_INFO as u32).unwrap_or(0);
+            let (object_type, name) = self.info_cache.get(&info).cloned().unwrap_or((u32::MAX, String::new()));
+            self.names.entry(object_type).or_insert(name);
+            out.push(Entity { id: o, serial: obj_mem.u32(o + OBJ_SERIAL as u32).unwrap_or(0), mesh, mesh_ptr, matrix, object_type });
+        }
+        Ok(out)
+    }
+
+    /// Forget per-level caches (call when the land changes).
+    /// Parse a mesh that is not in the pack from game memory and look it up by its
+    /// signature. The result is cached per pointer.
+    fn identify(&mut self, dd: &mut Drydock, ptr: u32) -> i32 {
+        let mut found = -1;
+        if ptr != 0 && !self.signatures.is_empty() {
+            for len in [64 << 10, 256 << 10, 1 << 20] {
+                let Ok(data) = dd.read(ptr, len) else { continue };
+                if let Ok(m) = bw1_formats::l3d::Mesh::parse_at(&data, ptr) {
+                    found = self.signatures.get(&m.signature()).copied().unwrap_or(-1);
+                    break;
+                }
+            }
+        }
+        self.mesh_index.insert(ptr, found);
+        found
+    }
+
+    pub fn reset(&mut self) {
+        self.mesh_index.clear();
+    }
+}
+
+fn words(b: &[u8]) -> Vec<u32> {
+    b.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect()
+}
+
+/// Reads many small scattered structs with few protocol round trips by merging
+/// nearby ranges into chunks of at most 1 MiB.
+struct Gather {
+    chunks: Vec<(u32, Vec<u8>)>,
+}
+
+impl Gather {
+    const MAX_GAP: u32 = 1024;
+    const MAX_CHUNK: u32 = 1024 * 1024;
+
+    fn read(dd: &mut Drydock, ranges: impl Iterator<Item = (u32, usize)>) -> Result<Self> {
+        let mut rs: Vec<(u32, u32)> = ranges.map(|(a, l)| (a, a.saturating_add(l as u32))).collect();
+        rs.sort_unstable();
+        let mut merged: Vec<(u32, u32)> = Vec::new();
+        for (s, e) in rs {
+            if let Some(last) = merged.last_mut() {
+                if s <= last.1.saturating_add(Self::MAX_GAP) && e - last.0 <= Self::MAX_CHUNK {
+                    last.1 = last.1.max(e);
+                    continue;
+                }
+            }
+            merged.push((s, e));
+        }
+        let mut chunks = Vec::with_capacity(merged.len());
+        for (s, e) in merged {
+            if let Ok(b) = dd.read(s, (e - s) as usize) {
+                chunks.push((s, b));
+            }
+        }
+        Ok(Self { chunks })
+    }
+
+    fn bytes(&self, addr: u32, len: usize) -> Option<&[u8]> {
+        let i = self.chunks.partition_point(|(s, _)| *s <= addr).checked_sub(1)?;
+        let (s, b) = &self.chunks[i];
+        let off = (addr - s) as usize;
+        b.get(off..off + len)
+    }
+
+    fn u32(&self, addr: u32) -> Option<u32> {
+        self.bytes(addr, 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+    }
+}

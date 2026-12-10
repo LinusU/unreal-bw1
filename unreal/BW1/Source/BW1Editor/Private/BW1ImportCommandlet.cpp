@@ -1,0 +1,653 @@
+#include "BW1ImportCommandlet.h"
+
+#include "BW1World.h"
+#include "Components/DirectionalLightComponent.h"
+#include "Components/ExponentialHeightFogComponent.h"
+#include "Components/SkyAtmosphereComponent.h"
+#include "Components/SkyLightComponent.h"
+#include "Components/StaticMeshComponent.h"
+#include "Components/VolumetricCloudComponent.h"
+#include "Dom/JsonObject.h"
+#include "Editor.h"
+#include "Engine/DirectionalLight.h"
+#include "Engine/ExponentialHeightFog.h"
+#include "Engine/PostProcessVolume.h"
+#include "Engine/SkyLight.h"
+#include "Engine/StaticMesh.h"
+#include "Engine/StaticMeshActor.h"
+#include "Engine/Texture2D.h"
+#include "FileHelpers.h"
+#include "IImageWrapper.h"
+#include "IImageWrapperModule.h"
+#include "Landscape.h"
+#include "LandscapeEditorSubsystem.h"
+#include "LandscapeLayerInfoObject.h"
+#include "MaterialEditingLibrary.h"
+#include "Materials/Material.h"
+#include "Materials/MaterialExpressionComponentMask.h"
+#include "Materials/MaterialExpressionConstant.h"
+#include "Materials/MaterialExpressionConstant3Vector.h"
+#include "Materials/MaterialExpressionCustom.h"
+#include "Materials/MaterialExpressionMultiply.h"
+#include "Materials/MaterialExpressionPixelDepth.h"
+#include "Materials/MaterialExpressionScalarParameter.h"
+#include "Materials/MaterialExpressionSingleLayerWaterMaterialOutput.h"
+#include "Materials/MaterialExpressionTextureSampleParameter2D.h"
+#include "Materials/MaterialExpressionTime.h"
+#include "Materials/MaterialExpressionVectorParameter.h"
+#include "Materials/MaterialExpressionWorldPosition.h"
+#include "Materials/MaterialExpressionLandscapeLayerBlend.h"
+#include "Materials/MaterialExpressionLandscapeLayerCoords.h"
+#include "Materials/MaterialInstanceConstant.h"
+#include "MeshDescription.h"
+#include "Misc/FileHelper.h"
+#include "RenderingThread.h"
+#include "Misc/PackageName.h"
+#include "Misc/Paths.h"
+#include "Modules/ModuleManager.h"
+#include "Serialization/JsonReader.h"
+#include "Serialization/JsonSerializer.h"
+#include "StaticMeshAttributes.h"
+#include "UObject/Package.h"
+#include "UObject/SavePackage.h"
+
+DEFINE_LOG_CATEGORY_STATIC(LogBW1Import, Log, All);
+
+namespace BW1Import
+{
+	const TCHAR* Root = TEXT("/Game/Imported");
+
+	bool Save(UObject* Asset)
+	{
+		UPackage* Package = Asset->GetOutermost();
+		Package->MarkPackageDirty();
+		const FString File = FPackageName::LongPackageNameToFilename(Package->GetName(), FPackageName::GetAssetPackageExtension());
+		FSavePackageArgs Args;
+		Args.TopLevelFlags = RF_Public | RF_Standalone;
+		Args.SaveFlags = SAVE_NoError;
+		const bool bOk = UPackage::SavePackage(Package, Asset, *File, Args);
+		if (!bOk)
+		{
+			UE_LOG(LogBW1Import, Error, TEXT("Failed to save %s"), *Package->GetName());
+		}
+		return bOk;
+	}
+
+	template <typename T>
+	T* NewAsset(const FString& PackagePath, const FString& Name)
+	{
+		UPackage* Package = CreatePackage(*(PackagePath / Name));
+		Package->FullyLoad();
+		return NewObject<T>(Package, *Name, RF_Public | RF_Standalone);
+	}
+
+	TSharedPtr<FJsonValue> LoadJson(const FString& Path)
+	{
+		FString Text;
+		if (!FFileHelper::LoadFileToString(Text, *Path))
+		{
+			UE_LOG(LogBW1Import, Error, TEXT("Cannot read %s"), *Path);
+			return nullptr;
+		}
+		TSharedPtr<FJsonValue> Value;
+		const TSharedRef<TJsonReader<>> Reader = TJsonReaderFactory<>::Create(Text);
+		if (!FJsonSerializer::Deserialize(Reader, Value) || !Value.IsValid())
+		{
+			UE_LOG(LogBW1Import, Error, TEXT("Bad JSON in %s"), *Path);
+			return nullptr;
+		}
+		return Value;
+	}
+
+	/** Import a PNG as a texture asset. */
+	UTexture2D* ImportTexture(const FString& File, const FString& PackagePath, const FString& Name, bool bSRGB)
+	{
+		TArray<uint8> Compressed;
+		if (!FFileHelper::LoadFileToArray(Compressed, *File))
+		{
+			UE_LOG(LogBW1Import, Error, TEXT("Cannot read %s"), *File);
+			return nullptr;
+		}
+		IImageWrapperModule& Images = FModuleManager::LoadModuleChecked<IImageWrapperModule>(TEXT("ImageWrapper"));
+		TSharedPtr<IImageWrapper> Png = Images.CreateImageWrapper(EImageFormat::PNG);
+		TArray<uint8> Bgra;
+		if (!Png || !Png->SetCompressed(Compressed.GetData(), Compressed.Num()) || !Png->GetRaw(ERGBFormat::BGRA, 8, Bgra))
+		{
+			UE_LOG(LogBW1Import, Error, TEXT("Cannot decode %s"), *File);
+			return nullptr;
+		}
+		UTexture2D* Tex = NewAsset<UTexture2D>(PackagePath, Name);
+		Tex->Source.Init(Png->GetWidth(), Png->GetHeight(), 1, 1, TSF_BGRA8, Bgra.GetData());
+		Tex->SRGB = bSRGB;
+		Tex->CompressionSettings = TC_Default;
+		Tex->LODGroup = TEXTUREGROUP_World;
+		Tex->PostEditChange();
+		Save(Tex);
+		return Tex;
+	}
+
+	template <typename T>
+	T* Expr(UMaterial* M, int32 X, int32 Y)
+	{
+		return Cast<T>(UMaterialEditingLibrary::CreateMaterialExpression(M, T::StaticClass(), X, Y));
+	}
+
+	UMaterialExpressionCustom* Custom(UMaterial* M, int32 X, int32 Y, const FString& Code, ECustomMaterialOutputType Out, TArray<FString> Inputs)
+	{
+		UMaterialExpressionCustom* C = Expr<UMaterialExpressionCustom>(M, X, Y);
+		C->Code = Code;
+		C->OutputType = Out;
+		C->Inputs.Reset();
+		for (const FString& In : Inputs)
+		{
+			C->Inputs.AddDefaulted_GetRef().InputName = *In;
+		}
+		return C;
+	}
+
+	enum class EObjectBlend { Opaque, Masked, Translucent, Additive };
+
+	/** Master material for game meshes: BaseTexture × Tint. */
+	UMaterial* MakeObjectMaterial(const FString& Name, EObjectBlend Blend)
+	{
+		UMaterial* M = NewAsset<UMaterial>(FString(Root) / TEXT("Materials"), Name);
+		M->BlendMode = Blend == EObjectBlend::Opaque ? BLEND_Opaque
+			: Blend == EObjectBlend::Masked ? BLEND_Masked
+			: Blend == EObjectBlend::Translucent ? BLEND_Translucent : BLEND_Additive;
+		M->TwoSided = Blend != EObjectBlend::Opaque;
+		M->bUsedWithInstancedStaticMeshes = true;
+		M->bUsedWithNanite = Blend == EObjectBlend::Opaque || Blend == EObjectBlend::Masked;
+		M->OpacityMaskClipValue = 0.4f;
+
+		auto* Tex = Expr<UMaterialExpressionTextureSampleParameter2D>(M, -700, 0);
+		Tex->ParameterName = TEXT("BaseTexture");
+		Tex->Texture = LoadObject<UTexture2D>(nullptr, TEXT("/Engine/EngineResources/WhiteSquareTexture.WhiteSquareTexture"));
+		auto* Tint = Expr<UMaterialExpressionVectorParameter>(M, -700, 300);
+		Tint->ParameterName = TEXT("Tint");
+		Tint->DefaultValue = FLinearColor::White;
+		auto* Mul = Expr<UMaterialExpressionMultiply>(M, -350, 100);
+		Mul->A.Connect(0, Tex);
+		Mul->B.Connect(0, Tint);
+
+		if (Blend == EObjectBlend::Additive)
+		{
+			M->SetShadingModel(MSM_Unlit);
+			UMaterialEditingLibrary::ConnectMaterialProperty(Mul, TEXT(""), MP_EmissiveColor);
+		}
+		else
+		{
+			UMaterialEditingLibrary::ConnectMaterialProperty(Mul, TEXT(""), MP_BaseColor);
+			auto* Rough = Expr<UMaterialExpressionConstant>(M, -350, 300);
+			Rough->R = 0.85f;
+			UMaterialEditingLibrary::ConnectMaterialProperty(Rough, TEXT(""), MP_Roughness);
+		}
+		if (Blend == EObjectBlend::Masked)
+		{
+			UMaterialEditingLibrary::ConnectMaterialProperty(Tex, TEXT("A"), MP_OpacityMask);
+		}
+		else if (Blend == EObjectBlend::Translucent)
+		{
+			UMaterialEditingLibrary::ConnectMaterialProperty(Tex, TEXT("A"), MP_Opacity);
+		}
+		UMaterialEditingLibrary::RecompileMaterial(M);
+		Save(M);
+		return M;
+	}
+
+	/**
+	 * Landscape material: the game's own painted island as a macro colour map, with
+	 * each layer's game texture tiled as close-up detail and faded out with distance.
+	 */
+	UMaterial* MakeTerrainMaterial(const FString& PackagePath, UTexture2D* Albedo, const TArray<TPair<FName, UTexture2D*>>& Layers, float LandscapeQuads)
+	{
+		UMaterial* M = NewAsset<UMaterial>(PackagePath, TEXT("M_Terrain"));
+		M->bUsedWithNanite = true;
+
+		auto* MacroUV = Expr<UMaterialExpressionLandscapeLayerCoords>(M, -1400, -400);
+		MacroUV->MappingScale = LandscapeQuads;
+		auto* Macro = Expr<UMaterialExpressionTextureSampleParameter2D>(M, -1100, -400);
+		Macro->ParameterName = TEXT("MacroAlbedo");
+		Macro->Texture = Albedo;
+		Macro->Coordinates.Connect(0, MacroUV);
+
+		auto* DetailUV = Expr<UMaterialExpressionLandscapeLayerCoords>(M, -1400, 200);
+		DetailUV->MappingScale = 3.0f;
+		auto* Blend = Expr<UMaterialExpressionLandscapeLayerBlend>(M, -700, 200);
+		int32 Y = 0;
+		for (const TPair<FName, UTexture2D*>& L : Layers)
+		{
+			auto* T = Expr<UMaterialExpressionTextureSampleParameter2D>(M, -1100, 200 + Y);
+			T->ParameterName = *FString::Printf(TEXT("Detail_%s"), *L.Key.ToString());
+			T->Texture = L.Value;
+			T->Coordinates.Connect(0, DetailUV);
+			FLayerBlendInput& In = Blend->Layers.AddDefaulted_GetRef();
+			In.LayerName = L.Key;
+			In.BlendType = LB_WeightBlend;
+			In.PreviewWeight = Y == 0 ? 1.f : 0.f;
+			In.LayerInput.Connect(0, T);
+			Y += 250;
+		}
+
+		auto* Strength = Expr<UMaterialExpressionScalarParameter>(M, -700, -150);
+		Strength->ParameterName = TEXT("DetailStrength");
+		Strength->DefaultValue = 1.0f;
+		auto* Depth = Expr<UMaterialExpressionPixelDepth>(M, -700, -50);
+		// Detail is relative: divide by its own luminance average so the macro map
+		// keeps the island's colours, and fade it out with distance to avoid tiling.
+		auto* Combine = Custom(M, -350, -200,
+			TEXT("float l = max(dot(Detail, float3(0.3, 0.59, 0.11)), 1e-3);\n")
+			TEXT("float3 d = Detail / (0.6 * l + 0.4 * 0.18);\n")
+			TEXT("float fade = saturate(1 - Depth / 8000.0);\n")
+			TEXT("return Macro * lerp(1.0, d, Strength * fade);"),
+			CMOT_Float3, { TEXT("Macro"), TEXT("Detail"), TEXT("Strength"), TEXT("Depth") });
+		Combine->Inputs[0].Input.Connect(0, Macro);
+		Combine->Inputs[1].Input.Connect(0, Blend);
+		Combine->Inputs[2].Input.Connect(0, Strength);
+		Combine->Inputs[3].Input.Connect(0, Depth);
+		UMaterialEditingLibrary::ConnectMaterialProperty(Combine, TEXT(""), MP_BaseColor);
+		auto* Rough = Expr<UMaterialExpressionConstant>(M, -350, 100);
+		Rough->R = 0.9f;
+		UMaterialEditingLibrary::ConnectMaterialProperty(Rough, TEXT(""), MP_Roughness);
+		UMaterialEditingLibrary::RecompileMaterial(M);
+		Save(M);
+		return M;
+	}
+
+	/** Single-layer water with procedural swell. */
+	UMaterial* MakeWaterMaterial()
+	{
+		UMaterial* M = NewAsset<UMaterial>(FString(Root) / TEXT("Materials"), TEXT("M_Water"));
+		M->SetShadingModel(MSM_SingleLayerWater);
+		M->BlendMode = BLEND_Opaque;
+
+		auto* Color = Expr<UMaterialExpressionConstant3Vector>(M, -400, -200);
+		Color->Constant = FLinearColor(0.02f, 0.08f, 0.1f);
+		UMaterialEditingLibrary::ConnectMaterialProperty(Color, TEXT(""), MP_BaseColor);
+		auto* Rough = Expr<UMaterialExpressionConstant>(M, -400, -50);
+		Rough->R = 0.04f;
+		UMaterialEditingLibrary::ConnectMaterialProperty(Rough, TEXT(""), MP_Roughness);
+
+		auto* WP = Expr<UMaterialExpressionWorldPosition>(M, -800, 100);
+		auto* Time = Expr<UMaterialExpressionTime>(M, -800, 250);
+		auto* Waves = Custom(M, -400, 100,
+			TEXT("float2 p = WorldPos.xy * 0.001;\n")
+			TEXT("float2 g = 0;\n")
+			TEXT("float2 dirs[4] = { float2(1, 0.3), float2(-0.4, 1), float2(0.7, -0.8), float2(-1, -0.2) };\n")
+			TEXT("float freqs[4] = { 1.3, 2.1, 3.7, 6.3 };\n")
+			TEXT("for (int i = 0; i < 4; i++) {\n")
+			TEXT("  float2 d = normalize(dirs[i]);\n")
+			TEXT("  float ph = dot(p, d) * freqs[i] * 6.2831 + T * (0.6 + 0.3 * i);\n")
+			TEXT("  g += d * cos(ph) * (0.12 / (1 + i));\n")
+			TEXT("}\n")
+			TEXT("return normalize(float3(-g, 1));"),
+			CMOT_Float3, { TEXT("WorldPos"), TEXT("T") });
+		Waves->Inputs[0].Input.Connect(0, WP);
+		Waves->Inputs[1].Input.Connect(0, Time);
+		UMaterialEditingLibrary::ConnectMaterialProperty(Waves, TEXT(""), MP_Normal);
+
+		auto* Out = Expr<UMaterialExpressionSingleLayerWaterMaterialOutput>(M, 0, 300);
+		auto* Scatter = Expr<UMaterialExpressionConstant3Vector>(M, -400, 400);
+		Scatter->Constant = FLinearColor(0.02f, 0.06f, 0.05f);
+		auto* Absorb = Expr<UMaterialExpressionConstant3Vector>(M, -400, 550);
+		Absorb->Constant = FLinearColor(0.35f, 0.08f, 0.05f);
+		Out->ScatteringCoefficients.Connect(0, Scatter);
+		Out->AbsorptionCoefficients.Connect(0, Absorb);
+		UMaterialEditingLibrary::RecompileMaterial(M);
+		Save(M);
+		return M;
+	}
+
+	struct FMaterialKey
+	{
+		FString Texture;
+		FLinearColor Color;
+		EObjectBlend Blend;
+	};
+
+	struct FImporter
+	{
+		FString ExportDir;
+		TMap<FString, UTexture2D*> Textures;
+		TMap<FString, UMaterialInstanceConstant*> Instances;
+		UMaterial* Masters[4] = {};
+
+		UTexture2D* MeshTexture(const FString& File)
+		{
+			if (UTexture2D** Found = Textures.Find(File))
+			{
+				return *Found;
+			}
+			UTexture2D* T = ImportTexture(ExportDir / TEXT("meshes") / File, FString(Root) / TEXT("Textures"), TEXT("T_") + FPaths::GetBaseFilename(File), true);
+			Textures.Add(File, T);
+			return T;
+		}
+
+		UMaterialInterface* Material(const TSharedPtr<FJsonObject>& J)
+		{
+			FString Texture;
+			J->TryGetStringField(TEXT("texture"), Texture);
+			const TArray<TSharedPtr<FJsonValue>>& C = J->GetArrayField(TEXT("color"));
+			const FColor Srgb(uint8(C[0]->AsNumber()), uint8(C[1]->AsNumber()), uint8(C[2]->AsNumber()), uint8(C[3]->AsNumber()));
+			const FString BlendName = J->GetStringField(TEXT("blend"));
+			const EObjectBlend Blend = BlendName == TEXT("masked") ? EObjectBlend::Masked
+				: BlendName == TEXT("translucent") ? EObjectBlend::Translucent
+				: BlendName == TEXT("additive") ? EObjectBlend::Additive : EObjectBlend::Opaque;
+			// Textured materials ignore the colour (it is usually unset).
+			const FLinearColor Tint = Texture.IsEmpty() ? FLinearColor::FromSRGBColor(Srgb) : FLinearColor::White;
+			const FString Key = FString::Printf(TEXT("%s_%s_%d"), Texture.IsEmpty() ? TEXT("Solid") : *FPaths::GetBaseFilename(Texture),
+				*Srgb.ToHex(), int32(Blend));
+			if (UMaterialInstanceConstant** Found = Instances.Find(Key))
+			{
+				return *Found;
+			}
+			UMaterialInstanceConstant* MI = NewAsset<UMaterialInstanceConstant>(FString(Root) / TEXT("Materials/Instances"), TEXT("MI_") + Key);
+			MI->SetParentEditorOnly(Masters[int32(Blend)]);
+			if (!Texture.IsEmpty())
+			{
+				if (UTexture2D* T = MeshTexture(Texture))
+				{
+					MI->SetTextureParameterValueEditorOnly(FMaterialParameterInfo(TEXT("BaseTexture")), T);
+				}
+			}
+			MI->SetVectorParameterValueEditorOnly(FMaterialParameterInfo(TEXT("Tint")), Tint);
+			MI->PostEditChange();
+			Save(MI);
+			Instances.Add(Key, MI);
+			return MI;
+		}
+
+		UStaticMesh* Mesh(const TSharedPtr<FJsonObject>& Entry)
+		{
+			const FString File = ExportDir / TEXT("meshes") / Entry->GetStringField(TEXT("file"));
+			TArray<uint8> Data;
+			if (!FFileHelper::LoadFileToArray(Data, *File) || Data.Num() < 8 || FMemory::Memcmp(Data.GetData(), "BWM1", 4) != 0)
+			{
+				UE_LOG(LogBW1Import, Error, TEXT("Bad mesh file %s"), *File);
+				return nullptr;
+			}
+			int64 Off = 4;
+			auto ReadU32 = [&](uint32& V) { if (Off + 4 > Data.Num()) return false; FMemory::Memcpy(&V, Data.GetData() + Off, 4); Off += 4; return true; };
+			auto ReadFloats = [&](float* Out, int64 N) { if (Off + 4 * N > Data.Num()) return false; FMemory::Memcpy(Out, Data.GetData() + Off, 4 * N); Off += 4 * N; return true; };
+
+			const TArray<TSharedPtr<FJsonValue>>& Mats = Entry->GetArrayField(TEXT("materials"));
+			TArray<UMaterialInterface*> SlotMaterials;
+			bool bNaniteOk = true;
+			for (const TSharedPtr<FJsonValue>& V : Mats)
+			{
+				const FString B = V->AsObject()->GetStringField(TEXT("blend"));
+				bNaniteOk &= B == TEXT("opaque") || B == TEXT("masked");
+				SlotMaterials.Add(Material(V->AsObject()));
+			}
+
+			FMeshDescription MD;
+			FStaticMeshAttributes Attrs(MD);
+			Attrs.Register();
+			TVertexAttributesRef<FVector3f> Positions = Attrs.GetVertexPositions();
+			TVertexInstanceAttributesRef<FVector3f> Normals = Attrs.GetVertexInstanceNormals();
+			TVertexInstanceAttributesRef<FVector2f> UVs = Attrs.GetVertexInstanceUVs();
+			UVs.SetNumChannels(1);
+			TPolygonGroupAttributesRef<FName> SlotNames = Attrs.GetPolygonGroupMaterialSlotNames();
+
+			uint32 SectionCount = 0;
+			ReadU32(SectionCount);
+			int32 Triangles = 0;
+			for (uint32 S = 0; S < SectionCount; ++S)
+			{
+				uint32 MatIndex, NumV, NumI;
+				if (!ReadU32(MatIndex) || !ReadU32(NumV) || !ReadU32(NumI))
+				{
+					return nullptr;
+				}
+				TArray<float> P, N, T;
+				P.SetNumUninitialized(NumV * 3);
+				N.SetNumUninitialized(NumV * 3);
+				T.SetNumUninitialized(NumV * 2);
+				TArray<uint32> I;
+				I.SetNumUninitialized(NumI);
+				if (!ReadFloats(P.GetData(), NumV * 3) || !ReadFloats(N.GetData(), NumV * 3) || !ReadFloats(T.GetData(), NumV * 2)
+					|| Off + 4 * int64(NumI) > Data.Num())
+				{
+					return nullptr;
+				}
+				FMemory::Memcpy(I.GetData(), Data.GetData() + Off, 4 * NumI);
+				Off += 4 * NumI;
+
+				const FPolygonGroupID Group = MD.CreatePolygonGroup();
+				SlotNames[Group] = *FString::Printf(TEXT("Slot%u"), MatIndex);
+				TArray<FVertexInstanceID> Inst;
+				Inst.Reserve(NumV);
+				for (uint32 V = 0; V < NumV; ++V)
+				{
+					const FVertexID Vid = MD.CreateVertex();
+					Positions[Vid] = FVector3f(P[V * 3], P[V * 3 + 1], P[V * 3 + 2]);
+					const FVertexInstanceID Iid = MD.CreateVertexInstance(Vid);
+					FVector3f Nrm(N[V * 3], N[V * 3 + 1], N[V * 3 + 2]);
+					Normals[Iid] = Nrm.GetSafeNormal(UE_SMALL_NUMBER, FVector3f::ZAxisVector);
+					UVs.Set(Iid, 0, FVector2f(T[V * 2], T[V * 2 + 1]));
+					Inst.Add(Iid);
+				}
+				for (uint32 K = 0; K + 2 < NumI; K += 3)
+				{
+					const uint32 A = I[K], B = I[K + 1], C = I[K + 2];
+					if (A >= NumV || B >= NumV || C >= NumV || A == B || B == C || A == C)
+					{
+						continue;
+					}
+					MD.CreateTriangle(Group, { Inst[A], Inst[B], Inst[C] });
+					++Triangles;
+				}
+			}
+			if (Triangles == 0)
+			{
+				return nullptr;
+			}
+
+			const int32 Index = int32(Entry->GetNumberField(TEXT("index")));
+			const FString Name = FString::Printf(TEXT("SM_%03d_%s"), Index, *Entry->GetStringField(TEXT("name")));
+			UStaticMesh* SM = NewAsset<UStaticMesh>(FString(Root) / TEXT("Meshes"), Name);
+			for (int32 S = 0; S < SlotMaterials.Num(); ++S)
+			{
+				const FName Slot = *FString::Printf(TEXT("Slot%d"), S);
+				SM->GetStaticMaterials().Add(FStaticMaterial(SlotMaterials[S], Slot, Slot));
+			}
+			FStaticMeshSourceModel& Src = SM->AddSourceModel();
+			Src.BuildSettings.bRecomputeNormals = false;
+			Src.BuildSettings.bRecomputeTangents = true;
+			Src.BuildSettings.bGenerateLightmapUVs = false;
+			Src.BuildSettings.bBuildReversedIndexBuffer = false;
+			SM->CreateMeshDescription(0, MoveTemp(MD));
+			SM->CommitMeshDescription(0);
+			FMeshNaniteSettings Nanite = SM->GetNaniteSettings();
+			Nanite.bEnabled = bNaniteOk;
+			SM->SetNaniteSettings(Nanite);
+			SM->Build(/*bInSilent=*/true);
+			SM->PostEditChange();
+			Save(SM);
+			return SM;
+		}
+	};
+}
+
+UBW1ImportCommandlet::UBW1ImportCommandlet()
+{
+	IsClient = false;
+	IsEditor = true;
+	IsServer = false;
+	LogToConsole = true;
+}
+
+int32 UBW1ImportCommandlet::Main(const FString& Params)
+{
+	using namespace BW1Import;
+
+	FString ExportDir = FPaths::ConvertRelativePathToFull(FPaths::ProjectDir(), TEXT("../../local/export"));
+	FParse::Value(*Params, TEXT("Export="), ExportDir);
+	FString LandName = TEXT("land1");
+	FParse::Value(*Params, TEXT("Land="), LandName);
+	const bool bSkipMeshes = FParse::Param(*Params, TEXT("SkipMeshes"));
+
+	FImporter Imp;
+	Imp.ExportDir = ExportDir;
+	Imp.Masters[int32(EObjectBlend::Opaque)] = MakeObjectMaterial(TEXT("M_Object"), EObjectBlend::Opaque);
+	Imp.Masters[int32(EObjectBlend::Masked)] = MakeObjectMaterial(TEXT("M_ObjectMasked"), EObjectBlend::Masked);
+	Imp.Masters[int32(EObjectBlend::Translucent)] = MakeObjectMaterial(TEXT("M_ObjectTranslucent"), EObjectBlend::Translucent);
+	Imp.Masters[int32(EObjectBlend::Additive)] = MakeObjectMaterial(TEXT("M_ObjectAdditive"), EObjectBlend::Additive);
+	UMaterial* Water = MakeWaterMaterial();
+
+	// Meshes.
+	TArray<UStaticMesh*> Meshes;
+	if (!bSkipMeshes)
+	{
+		const TSharedPtr<FJsonValue> MeshIndex = LoadJson(ExportDir / TEXT("meshes/meshes.json"));
+		if (!MeshIndex)
+		{
+			return 1;
+		}
+		for (const TSharedPtr<FJsonValue>& V : MeshIndex->AsArray())
+		{
+			const TSharedPtr<FJsonObject> Entry = V->AsObject();
+			const int32 Index = int32(Entry->GetNumberField(TEXT("index")));
+			if (Meshes.Num() <= Index)
+			{
+				Meshes.SetNum(Index + 1);
+			}
+			Meshes[Index] = Imp.Mesh(Entry);
+			if (Index % 50 == 0)
+			{
+				UE_LOG(LogBW1Import, Display, TEXT("Meshes: %d"), Index);
+			}
+		}
+	}
+
+	// Landscape inputs.
+	const FString LandDir = ExportDir / LandName;
+	const TSharedPtr<FJsonValue> LandJson = LoadJson(LandDir / TEXT("land.json"));
+	if (!LandJson)
+	{
+		return 1;
+	}
+	const TSharedPtr<FJsonObject> Land = LandJson->AsObject();
+	const int32 Size = int32(Land->GetNumberField(TEXT("size")));
+	const double ScaleXY = Land->GetNumberField(TEXT("scale_xy"));
+	const double ScaleZ = Land->GetNumberField(TEXT("scale_z"));
+	const double SeaLevel = Land->GetNumberField(TEXT("sea_level_cm"));
+	const double MapSize = Land->GetNumberField(TEXT("map_size_cm"));
+	const FString LandPath = FString(Root) / LandName;
+	UTexture2D* Albedo = ImportTexture(LandDir / Land->GetStringField(TEXT("albedo")), LandPath, TEXT("T_MacroAlbedo"), true);
+	TArray<TPair<FName, UTexture2D*>> Layers;
+	TArray<FString> WeightFiles;
+	for (const TSharedPtr<FJsonValue>& V : Land->GetArrayField(TEXT("layers")))
+	{
+		const TSharedPtr<FJsonObject> L = V->AsObject();
+		const FString Name = L->GetStringField(TEXT("name"));
+		FString Detail;
+		UTexture2D* DetailTex = L->TryGetStringField(TEXT("detail"), Detail)
+			? ImportTexture(LandDir / Detail, LandPath, TEXT("T_Detail_") + Name, true) : nullptr;
+		Layers.Emplace(*Name, DetailTex);
+		WeightFiles.Add(LandDir / L->GetStringField(TEXT("weightmap")));
+	}
+	UMaterial* Terrain = MakeTerrainMaterial(LandPath, Albedo, Layers, float(Size - 1));
+
+	// The map.
+	UWorld* World = UEditorLoadingAndSavingUtils::NewBlankMap(false);
+	if (!World)
+	{
+		UE_LOG(LogBW1Import, Error, TEXT("Could not create a map"));
+		return 1;
+	}
+	ULandscapeEditorSubsystem* LandscapeEd = GEditor->GetEditorSubsystem<ULandscapeEditorSubsystem>();
+	const int32 Quads = Size - 1;
+	const int32 QuadsPerSection = 63, SectionsPerComponent = 2;
+	const int32 Components = Quads / (QuadsPerSection * SectionsPerComponent);
+	const FVector Centre(Quads * ScaleXY * 0.5, Quads * ScaleXY * 0.5, 0.0);
+	ALandscape* Landscape = LandscapeEd->CreateLandscape(Centre, FRotator::ZeroRotator, FVector(ScaleXY, ScaleXY, ScaleZ),
+		FIntPoint(Components, Components), SectionsPerComponent, QuadsPerSection, Terrain, 2);
+	if (!Landscape)
+	{
+		UE_LOG(LogBW1Import, Error, TEXT("CreateLandscape failed"));
+		return 1;
+	}
+	Landscape->SetActorLabel(TEXT("Island"));
+	LandscapeEd->ImportHeightmapFromFile(Landscape, TEXT("Layer"), LandDir / Land->GetStringField(TEXT("heightmap")));
+	for (int32 i = 0; i < Layers.Num(); ++i)
+	{
+		const FString InfoPath = LandPath / TEXT("Layers") / (Layers[i].Key.ToString() + TEXT("_LayerInfo"));
+		ULandscapeLayerInfoObject* Info = FPackageName::DoesPackageExist(InfoPath)
+			? LoadObject<ULandscapeLayerInfoObject>(nullptr, *(InfoPath + TEXT(".") + FPaths::GetBaseFilename(InfoPath)))
+			: LandscapeEd->CreateTargetLayerInfo(Layers[i].Key, LandPath / TEXT("Layers"));
+		if (!Info)
+		{
+			UE_LOG(LogBW1Import, Error, TEXT("No layer info for %s"), *Layers[i].Key.ToString());
+			continue;
+		}
+		if (!Landscape->UpdateTargetLayer(Layers[i].Key, FLandscapeTargetLayerSettings(Info)))
+		{
+			Landscape->AddTargetLayer(Layers[i].Key, FLandscapeTargetLayerSettings(Info));
+		}
+		LandscapeEd->ImportWeightmapFromFile(Landscape, TEXT("Layer"), Layers[i].Key, WeightFiles[i]);
+	}
+
+	// Edit layers merge on the GPU, normally on the editor's tick. Run that now
+	// so the saved components hold the real heights (needs -AllowCommandletRendering).
+	Landscape->ForceLayersFullUpdate();
+	Landscape->ForceUpdateLayersContent();
+	FlushRenderingCommands();
+	{
+		const FBox Bounds = Landscape->GetComponentsBoundingBox(true);
+		UE_LOG(LogBW1Import, Display, TEXT("Landscape bounds Z %.0f..%.0f cm"), Bounds.Min.Z, Bounds.Max.Z);
+	}
+
+	// Sky, sun and atmosphere (all dynamic, for Lumen).
+	ADirectionalLight* Sun = World->SpawnActor<ADirectionalLight>(FVector(0, 0, 100000), FRotator(-38.f, 35.f, 0.f));
+	Sun->SetActorLabel(TEXT("Sun"));
+	UDirectionalLightComponent* SunC = CastChecked<UDirectionalLightComponent>(Sun->GetLightComponent());
+	SunC->SetMobility(EComponentMobility::Movable);
+	SunC->SetIntensity(9.f);
+	SunC->SetAtmosphereSunLight(true);
+	SunC->SetDynamicShadowDistanceMovableLight(40000.f);
+	World->SpawnActor<ASkyAtmosphere>()->SetActorLabel(TEXT("SkyAtmosphere"));
+	ASkyLight* Sky = World->SpawnActor<ASkyLight>();
+	Sky->SetActorLabel(TEXT("SkyLight"));
+	Sky->GetLightComponent()->SetMobility(EComponentMobility::Movable);
+	Sky->GetLightComponent()->bRealTimeCapture = true;
+	AExponentialHeightFog* Fog = World->SpawnActor<AExponentialHeightFog>(FVector(0, 0, SeaLevel), FRotator::ZeroRotator);
+	Fog->SetActorLabel(TEXT("HeightFog"));
+	Fog->GetComponent()->SetFogDensity(0.004f);
+	Fog->GetComponent()->SetVolumetricFog(true);
+	World->SpawnActor<AVolumetricCloud>()->SetActorLabel(TEXT("Clouds"));
+	APostProcessVolume* Post = World->SpawnActor<APostProcessVolume>();
+	Post->SetActorLabel(TEXT("PostProcess"));
+	Post->bUnbound = true;
+	Post->Settings.bOverride_DynamicGlobalIlluminationMethod = true;
+	Post->Settings.DynamicGlobalIlluminationMethod = EDynamicGlobalIlluminationMethod::Lumen;
+	Post->Settings.bOverride_ReflectionMethod = true;
+	Post->Settings.ReflectionMethod = EReflectionMethod::Lumen;
+
+	// The sea: one big plane at the game's water level.
+	UStaticMesh* Plane = LoadObject<UStaticMesh>(nullptr, TEXT("/Engine/BasicShapes/Plane.Plane"));
+	AStaticMeshActor* Sea = World->SpawnActor<AStaticMeshActor>(FVector(MapSize * 0.5, MapSize * 0.5, SeaLevel), FRotator::ZeroRotator);
+	Sea->SetActorLabel(TEXT("Sea"));
+	Sea->GetStaticMeshComponent()->SetStaticMesh(Plane);
+	Sea->GetStaticMeshComponent()->SetMaterial(0, Water);
+	Sea->SetActorScale3D(FVector(MapSize * 6.0 / 100.0, MapSize * 6.0 / 100.0, 1.0));
+
+	// The game mirror.
+	ABW1World* Mirror = World->SpawnActor<ABW1World>();
+	Mirror->SetActorLabel(TEXT("BlackAndWhite"));
+	Mirror->Meshes.Reset();
+	for (UStaticMesh* M : Meshes)
+	{
+		Mirror->Meshes.Add(M);
+	}
+	Mirror->FallbackMesh = LoadObject<UStaticMesh>(nullptr, TEXT("/Engine/BasicShapes/Sphere.Sphere"));
+
+	const FString MapPath = FString::Printf(TEXT("/Game/Maps/BW1_%s"), *LandName.Replace(TEXT("land"), TEXT("Land")));
+	if (!UEditorLoadingAndSavingUtils::SaveMap(World, MapPath))
+	{
+		UE_LOG(LogBW1Import, Error, TEXT("Could not save %s"), *MapPath);
+		return 1;
+	}
+	UEditorLoadingAndSavingUtils::SaveDirtyPackages(true, true);
+	UE_LOG(LogBW1Import, Display, TEXT("Imported %d meshes and %s into %s"), Meshes.Num(), *LandName, *MapPath);
+	return 0;
+}

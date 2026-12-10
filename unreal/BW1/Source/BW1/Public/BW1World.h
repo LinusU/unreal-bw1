@@ -1,0 +1,109 @@
+// Mirrors the running Black & White game: drives the view from the game camera and
+// draws every object the game draws with its imported Nanite mesh.
+#pragma once
+
+#include "CoreMinimal.h"
+#include "GameFramework/Actor.h"
+#include "BW1Bridge.h"
+#include "BW1World.generated.h"
+
+class UCameraComponent;
+class UInstancedStaticMeshComponent;
+class UStaticMesh;
+class UTexture2D;
+class UCanvas;
+
+UCLASS(Config = Game)
+class BW1_API ABW1World : public AActor
+{
+	GENERATED_BODY()
+
+public:
+	ABW1World();
+
+	/** The Rust bridge library; relative paths are relative to the project directory. */
+	UPROPERTY(EditAnywhere, Config, Category = "Black & White")
+	FString BridgeLibrary = TEXT("../../target/release/libbw1_bridge.dylib");
+
+	/** Bridge config JSON (see game/config.example.json); relative to the project directory. */
+	UPROPERTY(EditAnywhere, Config, Category = "Black & White")
+	FString BridgeConfig = TEXT("../../local/bw1.json");
+
+	/** Imported mesh for each index of AllMeshes.g3d (filled by the BW1Import commandlet). */
+	UPROPERTY(EditAnywhere, Category = "Black & White")
+	TArray<TObjectPtr<UStaticMesh>> Meshes;
+
+	/** Stand-in for objects whose mesh is not in AllMeshes.g3d (creatures, the hand, …). */
+	UPROPERTY(EditAnywhere, Category = "Black & White")
+	TObjectPtr<UStaticMesh> FallbackMesh;
+
+	UPROPERTY(VisibleAnywhere, Category = "Black & White")
+	TObjectPtr<UCameraComponent> Camera;
+
+	/** Forward mouse and keyboard to the game. */
+	UPROPERTY(EditAnywhere, Category = "Black & White")
+	bool bForwardInput = true;
+
+	/** Show frame, speed and entity counts on screen. */
+	UPROPERTY(EditAnywhere, Config, Category = "Black & White")
+	bool bShowStats = true;
+
+	/**
+	 * Frame rate cap. The emulated game shares the CPU with us; uncapped, Unreal's
+	 * threads slowed it to under half speed. 0 leaves the engine's setting alone.
+	 */
+	UPROPERTY(EditAnywhere, Config, Category = "Black & White")
+	float MaxFPS = 60.f;
+
+	/**
+	 * Show the original game's own frames instead of our render (toggled with Tab).
+	 * On at start, so menus, loading and saving work before our renderer has anything
+	 * to draw.
+	 */
+	UPROPERTY(EditAnywhere, Config, Category = "Black & White")
+	bool bShowOriginal = true;
+
+	/** The world currently receiving input (one per game world). */
+	static ABW1World* Active;
+
+	/** Called by UBW1ViewportClient for keys and mouse buttons; returns whether handled. */
+	bool HandleKey(const FKey& Key, EInputEvent Event);
+
+	/** Called by UBW1ViewportClient after the world is drawn: draws the original frame. */
+	void DrawOverlay(UCanvas* Canvas);
+
+	/** The part of a viewport of this size that shows the game: its aspect, centred. */
+	FBox2D GameRect(FIntPoint ViewportSize) const;
+
+protected:
+	virtual void BeginPlay() override;
+	virtual void EndPlay(const EEndPlayReason::Type Reason) override;
+	virtual void Tick(float DeltaSeconds) override;
+
+private:
+	void ApplyCamera(const FBW1CameraRaw& Cam, float Alpha);
+	void ApplyEntities(TConstArrayView<FBW1EntityRaw> Entities);
+	void ForwardMouse();
+	void SetShowOriginal(bool bOn);
+	void ShapeWindow();
+	void UpdateOriginalTexture();
+	UInstancedStaticMeshComponent* ComponentFor(int32 MeshIndex);
+
+	TUniquePtr<FBW1Bridge> Bridge;
+	TMap<int32, TObjectPtr<UInstancedStaticMeshComponent>> MeshComponents;
+
+	uint64 LastFrame = 0;
+	FBW1CameraRaw PrevCamera = {};
+	FBW1CameraRaw NextCamera = {};
+	double CameraBlendStart = 0.0;
+	double CameraBlendDuration = 1.0 / 30.0;
+	FVector2D LastMouse = FVector2D(-1.0, -1.0);
+	FString Error;
+	FBW1StatusRaw Status = {};
+	/** The game's screen aspect (width / height). */
+	float GameAspect = 4.f / 3.f;
+	bool bWindowShaped = false;
+	UPROPERTY(Transient)
+	TObjectPtr<UTexture2D> OriginalTexture;
+	uint64 OriginalSerial = 0;
+};

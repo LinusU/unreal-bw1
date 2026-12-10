@@ -1,0 +1,133 @@
+//! Runs a [`Session`] on its own thread in (approximately) real time, publishing the
+//! newest snapshot and delivering queued input between guest frames.
+
+use crate::game::Snapshot;
+use crate::session::{Config, Session};
+use anyhow::Result;
+use serde_json::Value;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+#[derive(Default)]
+pub struct Shared {
+    pub snapshot: Option<Arc<Snapshot>>,
+    pub error: Option<String>,
+    /// Guest seconds advanced per wall second over the last second or so.
+    pub speed: f64,
+    pub screen: (u32, u32),
+    /// The game has stopped: its exit code, or `None` inside if it halted.
+    pub ended: Option<Option<u32>>,
+    /// The game's own latest frame, while [`Runner::set_original`] is on.
+    pub frame: Option<Arc<crate::session::Frame>>,
+    /// Bumped for every new `frame`.
+    pub frame_serial: u64,
+}
+
+/// Guest seconds between snapshots: at most 30 a second, which only matters when the
+/// game presents faster (a refresh rate above 30 Hz). Reading every frame at 60 Hz cost
+/// about as much as emulating it, and the renderer interpolates anyway.
+pub const SNAPSHOT_INTERVAL: f64 = 1.0 / 30.0 - 0.002;
+
+pub struct Runner {
+    shared: Arc<Mutex<Shared>>,
+    input: Sender<Value>,
+    stop: Arc<AtomicBool>,
+    original: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Runner {
+    pub fn start(cfg: Config) -> Self {
+        let shared = Arc::new(Mutex::new(Shared { screen: (800, 600), ..Default::default() }));
+        let (tx, rx) = channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let original = Arc::new(AtomicBool::new(false));
+        let thread = {
+            let (shared, stop, original) = (shared.clone(), stop.clone(), original.clone());
+            std::thread::Builder::new()
+                .name("bw1-drydock".into())
+                .spawn(move || {
+                    if let Err(e) = run(cfg, &shared, rx, &stop, &original) {
+                        shared.lock().unwrap().error = Some(format!("{e:#}"));
+                    }
+                })
+                .expect("spawn bridge thread")
+        };
+        Self { shared, input: tx, stop, original, thread: Some(thread) }
+    }
+
+    /// Also capture the game's own frames (costs a PNG round trip per frame).
+    pub fn set_original(&self, on: bool) {
+        self.original.store(on, Ordering::Relaxed);
+    }
+
+    pub fn shared(&self) -> std::sync::MutexGuard<'_, Shared> {
+        self.shared.lock().unwrap()
+    }
+
+    pub fn send(&self, event: Value) {
+        let _ = self.input.send(event);
+    }
+}
+
+impl Drop for Runner {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+fn run(cfg: Config, shared: &Mutex<Shared>, input: Receiver<Value>, stop: &AtomicBool, original: &AtomicBool) -> Result<()> {
+    let mut s = Session::open(&cfg)?;
+    let wall0 = Instant::now();
+    let virt0 = s.virtual_s;
+    let (mut speed_wall, mut speed_virt) = (Instant::now(), s.virtual_s);
+    let mut last_snapshot = f64::NEG_INFINITY;
+    while !stop.load(Ordering::Relaxed) {
+        let events: Vec<Value> = input.try_iter().collect();
+        s.input(events)?;
+
+        // Keep guest time at or behind wall time; if emulation is slower than real
+        // time the game simply runs slow.
+        let ahead = (s.virtual_s - virt0) - wall0.elapsed().as_secs_f64();
+        if ahead > 0.002 {
+            std::thread::sleep(Duration::from_secs_f64(ahead.min(0.05)));
+            continue;
+        }
+        let presented = s.advance(0.1)?;
+        if let Some(ended) = s.ended {
+            let mut sh = shared.lock().unwrap();
+            sh.ended = Some(ended);
+            if let Some(halt) = &s.halt {
+                sh.error = Some(format!("the game halted: {halt}"));
+            }
+            break;
+        }
+        // The game's own frame: every presented frame, in menus and loading too.
+        if presented && original.load(Ordering::Relaxed) {
+            let frame = Arc::new(s.frame()?);
+            let mut sh = shared.lock().unwrap();
+            sh.screen = (frame.width, frame.height);
+            sh.frame = Some(frame);
+            sh.frame_serial += 1;
+        }
+        if presented && s.virtual_s - last_snapshot >= SNAPSHOT_INTERVAL {
+            last_snapshot = s.virtual_s;
+            let snap = s.snapshot()?;
+            let mut sh = shared.lock().unwrap();
+            sh.snapshot = Some(Arc::new(snap));
+            let dt = speed_wall.elapsed().as_secs_f64();
+            if dt > 1.0 {
+                sh.speed = (s.virtual_s - speed_virt) / dt;
+                speed_wall = Instant::now();
+                speed_virt = s.virtual_s;
+            }
+        }
+    }
+    Ok(())
+}

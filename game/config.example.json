@@ -1,0 +1,12 @@
+{
+  "drydock": "../drydock86/target/release/drydock",
+  "root": "/path/to/black-and-white",
+  "exe": "../bw1-decomp/orig/BW1W120/runblack-decrypted.exe",
+  "reg": [
+    "game/directx.reg"
+  ],
+  "overlay": "local/overlay",
+  "refresh_hz": 20,
+  "audio": "device",
+  "meshes": "local/export/meshes/meshes.json"
+}

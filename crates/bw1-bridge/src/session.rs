@@ -1,0 +1,213 @@
+//! A running game: Drydock child process plus the state reader.
+
+use crate::drydock::Drydock;
+use crate::game::{Reader, Snapshot};
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::path::PathBuf;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Config {
+    /// The `drydock` binary.
+    pub drydock: PathBuf,
+    /// Game installation directory (mounted read-only as `C:\GAME`).
+    pub root: PathBuf,
+    /// The executable; v1.20 (`runblack-decrypted.exe` from bw1-decomp) is the
+    /// version whose memory layout `game.rs` knows.
+    pub exe: PathBuf,
+    #[serde(default)]
+    pub reg: Vec<PathBuf>,
+    /// Persist guest file and registry writes (profiles, saves) here.
+    #[serde(default)]
+    pub overlay: Option<PathBuf>,
+    /// Start from a Drydock checkpoint instead of process start.
+    #[serde(default)]
+    pub restore: Option<PathBuf>,
+    #[serde(default)]
+    pub artifacts: Option<PathBuf>,
+    /// `meshes.json` from `bw1 export-meshes`, to recognise meshes the game loads
+    /// from their own files (the temple, creatures, the intro family).
+    #[serde(default)]
+    pub meshes: Option<PathBuf>,
+    /// Drydock audio output: "device" plays through the host's speakers, "discard"
+    /// (the default) mixes and drops. See `drydock run --help` for the others.
+    #[serde(default)]
+    pub audio: Option<String>,
+    /// Display refresh rate for the guest. The game draws one frame per vertical
+    /// blank, and each frame's transform and lighting is emulated, so a lower rate
+    /// makes the game run faster. We interpolate between snapshots anyway.
+    #[serde(default)]
+    pub refresh_hz: Option<u32>,
+}
+
+pub struct Session {
+    pub dd: Drydock,
+    reader: Reader,
+    land: String,
+    pub frames: u64,
+    pub virtual_s: f64,
+    pub screen: (u32, u32),
+    /// Set once the game has stopped running: its exit code, or `None` inside if it
+    /// halted without exiting (a crash Drydock could not continue past).
+    pub ended: Option<Option<u32>>,
+    /// Why the game halted, from Drydock's diagnostics.
+    pub halt: Option<String>,
+    /// Where to write Drydock's report when the game halts.
+    pub halt_report: Option<PathBuf>,
+}
+
+impl Session {
+    pub fn open(cfg: &Config) -> Result<Self> {
+        let mut dd = Drydock::spawn(&cfg.drydock)?;
+        let mut p = json!({
+            "exe": cfg.exe,
+            "root": cfg.root,
+            "audio": cfg.audio.as_deref().unwrap_or("discard"),
+            "reg": cfg.reg,
+        });
+        if let Some(o) = &cfg.overlay {
+            p["overlay"] = json!(o);
+        }
+        if let Some(r) = &cfg.restore {
+            p["restore"] = json!(r);
+        }
+        if let Some(a) = &cfg.artifacts {
+            p["artifacts"] = json!(a);
+        }
+        if let Some(hz) = cfg.refresh_hz {
+            p["refresh_hz"] = json!(hz);
+        }
+        let opened = dd.call("open", p).context("opening the game in drydock")?;
+        let state = dd.call("state", json!({}))?;
+        let mut reader = Reader::default();
+        if let Some(path) = &cfg.meshes {
+            reader.signatures = load_signatures(path).with_context(|| format!("reading {}", path.display()))?;
+        }
+        Ok(Self {
+            dd,
+            reader,
+            land: String::new(),
+            frames: state["frames_presented"].as_u64().unwrap_or(0),
+            virtual_s: opened["virtual_s"].as_f64().unwrap_or(0.0),
+            screen: (800, 600),
+            ended: None,
+            halt: None,
+            halt_report: cfg.overlay.as_ref().and_then(|o| Some(o.parent()?.join("drydock-halt.json"))),
+        })
+    }
+
+    /// Advance the guest by up to `seconds` of virtual time, stopping early at a
+    /// presented frame. Returns whether a frame was presented.
+    pub fn advance(&mut self, seconds: f64) -> Result<bool> {
+        let r = self.dd.call("run", json!({ "seconds": seconds, "until_present": true }))?;
+        self.virtual_s = r["virtual_s"].as_f64().unwrap_or(self.virtual_s);
+        let frames = r["frames_presented"].as_u64().unwrap_or(self.frames);
+        let presented = frames != self.frames;
+        // Drydock's RunStop, serialised externally tagged.
+        match &r["stop"] {
+            Value::Object(o) if o.contains_key("Exited") => {
+                self.ended = Some(o["Exited"]["code"].as_u64().map(|c| c as u32));
+            }
+            Value::String(s) if s == "Halted" => {
+                self.ended = Some(None);
+                let state = self.dd.call("state", json!({})).unwrap_or_default();
+                self.halt = Some(serde_json::to_string(&state["halt"]).unwrap_or_default());
+                // Keep Drydock's full report for diagnosing it.
+                if let (Some(path), Ok(report)) = (&self.halt_report, self.dd.call("report", json!({}))) {
+                    let _ = std::fs::write(path, serde_json::to_vec_pretty(&report).unwrap_or_default());
+                }
+            }
+            _ => {}
+        }
+        self.frames = frames;
+        Ok(presented)
+    }
+
+    /// Read the camera and visible objects. Call right after a presented frame,
+    /// when the game's draw list is complete.
+    pub fn snapshot(&mut self) -> Result<Snapshot> {
+        let mut snap = Snapshot { virtual_s: self.virtual_s, frame: self.frames, ..Default::default() };
+        if !Reader::in_game(&mut self.dd)? {
+            return Ok(snap);
+        }
+        let land = Reader::land_filename(&mut self.dd)?;
+        if land != self.land {
+            self.reader.reset();
+            self.land = land.clone();
+        }
+        snap.land = land;
+        snap.camera = Reader::camera(&mut self.dd)?;
+        snap.entities = self.reader.entities(&mut self.dd)?;
+        Ok(snap)
+    }
+
+    pub fn object_type_name(&self, t: u32) -> Option<&str> {
+        self.reader.names.get(&t).map(String::as_str)
+    }
+
+    /// Queue input events (Drydock protocol JSON) for immediate delivery.
+    pub fn input(&mut self, events: Vec<Value>) -> Result<()> {
+        if !events.is_empty() {
+            self.dd.call("input", json!({ "events": events }))?;
+        }
+        Ok(())
+    }
+
+    /// The frame the game last presented, as RGBA8.
+    pub fn frame(&mut self) -> Result<Frame> {
+        let r = self.dd.call("screenshot", json!({}))?;
+        let png = crate::drydock::decode_base64(r["png_base64"].as_str().context("screenshot: no png_base64")?)?;
+        let mut dec = png::Decoder::new(std::io::Cursor::new(png));
+        dec.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+        let mut reader = dec.read_info()?;
+        let mut buf = vec![0; reader.output_buffer_size()];
+        let info = reader.next_frame(&mut buf)?;
+        buf.truncate(info.buffer_size());
+        let rgba = match info.color_type {
+            png::ColorType::Rgba => buf,
+            png::ColorType::Rgb => buf.chunks_exact(3).flat_map(|p| [p[0], p[1], p[2], 255]).collect(),
+            t => anyhow::bail!("screenshot: unexpected colour type {t:?}"),
+        };
+        self.screen = (info.width, info.height);
+        Ok(Frame { width: info.width, height: info.height, rgba })
+    }
+
+    pub fn screenshot(&mut self, path: &std::path::Path) -> Result<()> {
+        let r = self.dd.call("screenshot", json!({ "path": path }))?;
+        if let (Some(w), Some(h)) = (r["width"].as_u64(), r["height"].as_u64()) {
+            self.screen = (w as u32, h as u32);
+        }
+        Ok(())
+    }
+
+    pub fn checkpoint(&mut self, path: &std::path::Path, label: &str) -> Result<()> {
+        self.dd.call("checkpoint.save", json!({ "path": path, "label": label }))?;
+        Ok(())
+    }
+}
+
+/// A frame of the game's own output.
+pub struct Frame {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+/// Signature → index for the meshes outside the pack (first one wins).
+fn load_signatures(path: &std::path::Path) -> Result<std::collections::HashMap<String, i32>> {
+    #[derive(serde::Deserialize)]
+    struct Entry {
+        index: i32,
+        #[serde(default)]
+        signature: String,
+    }
+    let entries: Vec<Entry> = serde_json::from_slice(&std::fs::read(path)?)?;
+    let mut map = std::collections::HashMap::new();
+    for e in entries {
+        if e.index >= 1000 && !e.signature.is_empty() {
+            map.entry(e.signature).or_insert(e.index);
+        }
+    }
+    Ok(map)
+}

@@ -1,0 +1,18 @@
+/target
+/local
+.DS_Store
+
+# Unreal
+/unreal/BW1/Binaries/
+/unreal/BW1/Intermediate/
+/unreal/BW1/Saved/
+/unreal/BW1/DerivedDataCache/
+/unreal/BW1/Plugins/*/Binaries/
+/unreal/BW1/Plugins/*/Intermediate/
+/unreal/BW1/.vscode/
+/unreal/BW1/*.xcworkspace
+/unreal/BW1/*.code-workspace
+
+# Assets converted from the user's copy of the game are never committed.
+/unreal/BW1/Content/Imported/
+/unreal/BW1/Content/Maps/
