@@ -42,6 +42,11 @@ const FIELD_INFO_FOOD: u32 = 0x120;
 /// The deepest `Field::Draw` lowers a crop, as a fraction of its height.
 const FIELD_MAX_SINK: f32 = -0.8;
 
+/// Vtable of `TotemStatue` (the raised hand), and its second 3D object: the drum it
+/// stands on, which it draws by lending it the object's own 3D slot for a moment.
+const TOTEM_STATUE_VTABLE: u32 = 0x008E_029C;
+const TOTEM_STATUE_BASE: u32 = 0x8C;
+
 // Object
 const OBJ_INFO: usize = 0x28;
 const OBJ_SERIAL: usize = 0x3C;
@@ -160,6 +165,15 @@ impl Reader {
         for &o in &objects {
             g3d_ptrs.push(obj_mem.u32(o + OBJ_3D as u32).unwrap_or(0));
         }
+        // Further pieces some classes draw besides their own 3D object.
+        let mut pieces: Vec<(u32, u32)> = objects.iter().copied().zip(g3d_ptrs.iter().copied()).collect();
+        for &o in &objects {
+            if obj_mem.u32(o) == Some(TOTEM_STATUE_VTABLE) {
+                let base = dd.read_u32(o + TOTEM_STATUE_BASE)?;
+                pieces.push((o, base));
+                g3d_ptrs.push(base);
+            }
+        }
         let g3d_mem = Gather::read(dd, g3d_ptrs.iter().filter(|p| **p != 0).map(|&p| (p, G3D_SIZE)))?;
 
         // Object infos are static tables: read new ones only.
@@ -182,8 +196,8 @@ impl Reader {
 
         let fields = self.fields(dd, &objects, &obj_mem)?;
 
-        let mut out = Vec::with_capacity(objects.len());
-        for (&o, &g) in objects.iter().zip(&g3d_ptrs) {
+        let mut out = Vec::with_capacity(pieces.len());
+        for &(o, g) in &pieces {
             if g == 0 {
                 continue;
             }
