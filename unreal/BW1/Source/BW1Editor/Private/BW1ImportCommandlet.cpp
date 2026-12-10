@@ -363,11 +363,19 @@ namespace BW1Import
 		Waves->Inputs[1].Input.Connect(0, Time);
 		UMaterialEditingLibrary::ConnectMaterialProperty(Waves, TEXT(""), MP_Normal);
 
+		// Opacity is how much of the surface covers the water itself; at the default of
+		// one nothing under the sea shows, however shallow.
+		auto* Cover = Expr<UMaterialExpressionConstant>(M, -400, 50);
+		Cover->R = 0.f;
+		UMaterialEditingLibrary::ConnectMaterialProperty(Cover, TEXT(""), MP_Opacity);
+
 		auto* Out = Expr<UMaterialExpressionSingleLayerWaterMaterialOutput>(M, 0, 300);
 		auto* Scatter = Expr<UMaterialExpressionConstant3Vector>(M, -400, 400);
-		Scatter->Constant = FLinearColor(0.02f, 0.06f, 0.05f);
+		// Per centimetre: clear enough in the shallows for the beach to fade into the
+		// sea, as the game's coast does, and opaque a few metres down.
+		Scatter->Constant = FLinearColor(0.0008f, 0.0025f, 0.002f);
 		auto* Absorb = Expr<UMaterialExpressionConstant3Vector>(M, -400, 550);
-		Absorb->Constant = FLinearColor(0.35f, 0.08f, 0.05f);
+		Absorb->Constant = FLinearColor(0.012f, 0.0035f, 0.0022f);
 		Out->ScatteringCoefficients.Connect(0, Scatter);
 		Out->AbsorptionCoefficients.Connect(0, Absorb);
 		UMaterialEditingLibrary::RecompileMaterial(M);

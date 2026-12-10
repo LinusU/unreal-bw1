@@ -27,6 +27,10 @@ const MAX_SEA_DEPTH: f32 = 60.0;
 /// The water surface, in metres: just under the altitude-3 beach ring that circles
 /// every island, so the altitude 0–2 shallows are under water and the beach is not.
 const SEA_LEVEL_M: f32 = (SEA_ALTITUDE as f32 + 0.85) * lnd::HEIGHT_UNIT;
+/// How much the ground near the waterline is roughened, in metres up or down, and
+/// how far above or below the sea that fades out.
+const SHORE_ROUGHNESS_M: f32 = 0.45;
+const SHORE_BAND_M: f32 = 1.2;
 
 #[derive(Serialize)]
 pub struct LandManifest {
@@ -98,7 +102,13 @@ pub fn export(lnd_path: &Path, out: &Path) -> Result<LandManifest> {
     let mut height_bytes = Vec::with_capacity(m * m * 2);
     for row in 0..m {
         for col in 0..m {
-            let h_m = sample(row as f32 * step, col as f32 * step);
+            let mut h_m = sample(row as f32 * step, col as f32 * step);
+            // The game's coast is ragged; the cell grid alone gives straight edges.
+            let near = (1.0 - (h_m - SEA_LEVEL_M).abs() / SHORE_BAND_M).max(0.0);
+            if near > 0.0 {
+                let noise = value_noise(row as f32 / 2.5, col as f32 / 2.5) + 0.5 * value_noise(row as f32 / 1.2, col as f32 / 1.2);
+                h_m += noise / 1.5 * SHORE_ROUGHNESS_M * near;
+            }
             let v = (32768.0 + h_m * 100.0 * 128.0 / LANDSCAPE_SCALE_Z).round().clamp(0.0, 65535.0) as u16;
             height_bytes.extend_from_slice(&v.to_le_bytes());
         }
@@ -208,6 +218,21 @@ pub fn export(lnd_path: &Path, out: &Path) -> Result<LandManifest> {
     };
     std::fs::write(out.join("land.json"), serde_json::to_string_pretty(&manifest)?)?;
     Ok(manifest)
+}
+
+/// Smooth pseudo-random field in -1..1 with features about one unit across.
+fn value_noise(x: f32, y: f32) -> f32 {
+    let at = |x: i32, y: i32| {
+        let h = (x as u32).wrapping_mul(0x8da6_b343) ^ (y as u32).wrapping_mul(0xd816_3841);
+        let h = (h ^ (h >> 13)).wrapping_mul(0x5bd1_e995);
+        ((h ^ (h >> 15)) & 0xffff) as f32 / 32767.5 - 1.0
+    };
+    let (x0, y0) = (x.floor() as i32, y.floor() as i32);
+    let smooth = |t: f32| t * t * (3.0 - 2.0 * t);
+    let (tx, ty) = (smooth(x - x0 as f32), smooth(y - y0 as f32));
+    let a = at(x0, y0) * (1.0 - ty) + at(x0, y0 + 1) * ty;
+    let b = at(x0 + 1, y0) * (1.0 - ty) + at(x0 + 1, y0 + 1) * ty;
+    a * (1.0 - tx) + b * tx
 }
 
 fn box_blur(src: &[f32], n: usize, r: isize) -> Vec<f32> {
