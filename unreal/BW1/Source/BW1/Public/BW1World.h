@@ -105,6 +105,13 @@ private:
 		AwaitingScreenshot,
 	};
 
+	/**
+	 * `-BW1Replay=<comparison dir>`: draw what its info.json recorded, without the
+	 * game, save replay.png there, then quit. For checking renderer changes.
+	 */
+	bool LoadReplay(const FString& Dir);
+	void TickReplay();
+
 	void StartCompare();
 	void TickCompare();
 	void SaveCompare(int32 Width, int32 Height, const TArray<FColor>& Rendered);
@@ -135,6 +142,9 @@ private:
 	UPROPERTY(Transient)
 	TObjectPtr<UTexture2D> OriginalTexture;
 	uint64 OriginalSerial = 0;
+
+	FString ReplayDir;
+	int32 ReplayFramesLeft = 0;
 
 	ECompare Compare = ECompare::Idle;
 	/** Rendered frames left before the screenshot. */

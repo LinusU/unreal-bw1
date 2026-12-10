@@ -5,6 +5,9 @@
 
 #include "Camera/CameraComponent.h"
 #include "Components/InstancedStaticMeshComponent.h"
+#include "Dom/JsonObject.h"
+#include "Serialization/JsonReader.h"
+#include "Serialization/JsonSerializer.h"
 #include "Engine/Canvas.h"
 #include "Engine/Engine.h"
 #include "Engine/Texture2D.h"
@@ -67,6 +70,19 @@ void ABW1World::BeginPlay()
 		Mode.SetHideCursorDuringCapture(false);
 		Mode.SetLockMouseToViewportBehavior(EMouseLockMode::DoNotLock);
 		PC->SetInputMode(Mode);
+	}
+
+	FString Replay;
+	if (FParse::Value(FCommandLine::Get(), TEXT("BW1Replay="), Replay))
+	{
+		bShowStats = false;
+		bShowOriginal = false;
+		if (!LoadReplay(ResolveProjectPath(Replay)))
+		{
+			UE_LOG(LogBW1, Error, TEXT("Cannot replay %s"), *Replay);
+			FPlatformMisc::RequestExit(false);
+		}
+		return;
 	}
 
 	FString ConfigJson;
@@ -179,6 +195,7 @@ void ABW1World::Tick(float DeltaSeconds)
 		}
 	}
 	TickCompare();
+	TickReplay();
 
 	// Kept out of comparison screenshots.
 	if (GEngine && Compare == ECompare::Idle && (bShowStats || !Error.IsEmpty()))
@@ -606,9 +623,11 @@ void ABW1World::SaveCompare(int32 Width, int32 Height, const TArray<FColor>& Ren
 	{
 		const FBW1EntityRaw& E = CompareEntities[i];
 		const UStaticMesh* Mesh = Meshes.IsValidIndex(E.Mesh) ? Meshes[E.Mesh].Get() : nullptr;
-		Info += FString::Printf(TEXT("%s\n    { \"mesh\": %d, \"asset\": \"%s\", \"type\": %u, \"id\": %u, \"origin\": [%.1f, %.1f, %.1f] }"),
-			i ? TEXT(",") : TEXT(""), E.Mesh, Mesh ? *Mesh->GetName() : TEXT(""), E.ObjectType, E.Id,
-			E.Origin[0], E.Origin[1], E.Origin[2]);
+		Info += FString::Printf(TEXT("%s\n    { \"mesh\": %d, \"asset\": \"%s\", \"type\": %u, \"id\": %u, \"flags\": %u, \"origin\": [%.1f, %.1f, %.1f], ")
+			TEXT("\"axes\": [%.5f, %.5f, %.5f, %.5f, %.5f, %.5f, %.5f, %.5f, %.5f] }"),
+			i ? TEXT(",") : TEXT(""), E.Mesh, Mesh ? *Mesh->GetName() : TEXT(""), E.ObjectType, E.Id, E.Flags,
+			E.Origin[0], E.Origin[1], E.Origin[2], E.AxisX[0], E.AxisX[1], E.AxisX[2], E.AxisY[0], E.AxisY[1], E.AxisY[2],
+			E.AxisZ[0], E.AxisZ[1], E.AxisZ[2]);
 	}
 	Info += TEXT("\n  ]\n}\n");
 	bOk &= FFileHelper::SaveStringToFile(Info, *(Dir / TEXT("info.json")));
@@ -635,4 +654,83 @@ void ABW1World::FinishCompare(const FString& Message)
 	{
 		GEngine->AddOnScreenDebugMessage(int32(GetUniqueID()) + 1, 4.f, FColor::Green, Message);
 	}
+}
+
+bool ABW1World::LoadReplay(const FString& Dir)
+{
+	FString Text;
+	TSharedPtr<FJsonObject> Info;
+	if (!FFileHelper::LoadFileToString(Text, *(Dir / TEXT("info.json")))
+		|| !FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Text), Info) || !Info)
+	{
+		return false;
+	}
+	auto Numbers = [](const TSharedPtr<FJsonObject>& Object, const TCHAR* Field, float* Out, int32 Count)
+	{
+		const TArray<TSharedPtr<FJsonValue>>* Values = nullptr;
+		if (!Object->TryGetArrayField(Field, Values) || Values->Num() != Count)
+		{
+			return false;
+		}
+		for (int32 i = 0; i < Count; ++i)
+		{
+			Out[i] = float((*Values)[i]->AsNumber());
+		}
+		return true;
+	};
+	const TSharedPtr<FJsonObject> Camera_ = Info->GetObjectField(TEXT("camera"));
+	FBW1CameraRaw Cam = {};
+	if (!Numbers(Camera_, TEXT("eye"), Cam.Eye, 3) || !Numbers(Camera_, TEXT("focus"), Cam.Focus, 3))
+	{
+		return false;
+	}
+	Cam.FovDeg = float(Camera_->GetNumberField(TEXT("fov_deg")));
+
+	TArray<FBW1EntityRaw> Entities;
+	for (const TSharedPtr<FJsonValue>& Value : Info->GetArrayField(TEXT("entities")))
+	{
+		const TSharedPtr<FJsonObject> J = Value->AsObject();
+		FBW1EntityRaw E = {};
+		E.Mesh = int32(J->GetNumberField(TEXT("mesh")));
+		J->TryGetNumberField(TEXT("flags"), E.Flags);
+		Numbers(J, TEXT("origin"), E.Origin, 3);
+		// Older comparisons recorded no orientation.
+		float Axes[9] = { 1, 0, 0, 0, 1, 0, 0, 0, 1 };
+		Numbers(J, TEXT("axes"), Axes, 9);
+		FMemory::Memcpy(E.AxisX, Axes, sizeof(E.AxisX));
+		FMemory::Memcpy(E.AxisY, Axes + 3, sizeof(E.AxisY));
+		FMemory::Memcpy(E.AxisZ, Axes + 6, sizeof(E.AxisZ));
+		Entities.Add(E);
+	}
+	PrevCamera = Cam;
+	ApplyCamera(Cam, 1.f);
+	ApplyEntities(Entities);
+	ReplayDir = Dir;
+	ReplayFramesLeft = 150;
+	return true;
+}
+
+void ABW1World::TickReplay()
+{
+	if (ReplayDir.IsEmpty() || --ReplayFramesLeft != 0)
+	{
+		if (ReplayFramesLeft == -10)
+		{
+			FPlatformMisc::RequestExit(false);
+		}
+		return;
+	}
+	ScreenshotHandle = UGameViewportClient::OnScreenshotCaptured().AddWeakLambda(this,
+		[this](int32 Width, int32 Height, const TArray<FColor>& Rendered)
+		{
+			TArray<FColor> Opaque = Rendered;
+			for (FColor& C : Opaque)
+			{
+				C.A = 255;
+			}
+			FImageUtils::SaveImageByExtension(*(ReplayDir / TEXT("replay.png")),
+				FImageView(Opaque.GetData(), Width, Height, EGammaSpace::sRGB));
+			UGameViewportClient::OnScreenshotCaptured().Remove(ScreenshotHandle);
+		});
+	FScreenshotRequest::RequestScreenshot(/*bShowUI=*/false);
 }
