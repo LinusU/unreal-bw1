@@ -5,6 +5,11 @@
 
 #include "Camera/CameraComponent.h"
 #include "Components/InstancedStaticMeshComponent.h"
+#include "Components/LightComponent.h"
+#include "Components/SkyLightComponent.h"
+#include "Engine/DirectionalLight.h"
+#include "Engine/SkyLight.h"
+#include "EngineUtils.h"
 #include "Dom/JsonObject.h"
 #include "Serialization/JsonReader.h"
 #include "Serialization/JsonSerializer.h"
@@ -53,6 +58,7 @@ void ABW1World::BeginPlay()
 {
 	Super::BeginPlay();
 	Active = this;
+	ApplyLight();
 	if (MaxFPS > 0.f)
 	{
 		// Set by code, after the game user settings have applied their own limit.
@@ -100,6 +106,29 @@ void ABW1World::BeginPlay()
 	}
 	// Starts on the game's own frames unless -BW1Modern; Tab switches either way.
 	SetShowOriginal(bShowOriginal && !FParse::Param(FCommandLine::Get(), TEXT("BW1Modern")));
+}
+
+void ABW1World::ApplyLight()
+{
+	FPostProcessSettings& Post = Camera->PostProcessSettings;
+	Post.bOverride_AutoExposureMethod = true;
+	Post.AutoExposureMethod = AEM_Manual;
+	Post.bOverride_AutoExposureApplyPhysicalCameraExposure = true;
+	Post.AutoExposureApplyPhysicalCameraExposure = false;
+	Post.bOverride_AutoExposureBias = true;
+	Post.AutoExposureBias = Exposure;
+	Post.bOverride_ColorSaturation = true;
+	Post.ColorSaturation = FVector4(Saturation, Saturation, Saturation, 1.0);
+	for (TActorIterator<ADirectionalLight> It(GetWorld()); It; ++It)
+	{
+		ULightComponent* Light = It->GetLightComponent();
+		Light->SetIntensity(Light->Intensity * SunScale);
+	}
+	for (TActorIterator<ASkyLight> It(GetWorld()); It; ++It)
+	{
+		USkyLightComponent* Light = It->GetLightComponent();
+		Light->SetIntensity(Light->Intensity * SkyScale);
+	}
 }
 
 void ABW1World::EndPlay(const EEndPlayReason::Type Reason)

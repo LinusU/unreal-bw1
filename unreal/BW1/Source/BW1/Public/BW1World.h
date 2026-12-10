@@ -75,6 +75,25 @@ public:
 	UPROPERTY(EditAnywhere, Config, Category = "Black & White")
 	FString CompareDirectory = TEXT("../../local/compare");
 
+	/**
+	 * The picture's exposure in stops. It is fixed: adapting to the view brightened
+	 * the game's dark, saturated land until it washed out.
+	 */
+	UPROPERTY(EditAnywhere, Config, Category = "Black & White|Light")
+	float Exposure = -0.6f;
+
+	/** Multiplier on the map's sun. */
+	UPROPERTY(EditAnywhere, Config, Category = "Black & White|Light")
+	float SunScale = 1.f;
+
+	/** Multiplier on the map's sky light, which fills what the sun misses. */
+	UPROPERTY(EditAnywhere, Config, Category = "Black & White|Light")
+	float SkyScale = 1.8f;
+
+	/** Colour saturation, 1 being unchanged. */
+	UPROPERTY(EditAnywhere, Config, Category = "Black & White|Light")
+	float Saturation = 1.f;
+
 	/** The world currently receiving input (one per game world). */
 	static ABW1World* Active;
 
@@ -117,6 +136,7 @@ private:
 	void SaveCompare(int32 Width, int32 Height, const TArray<FColor>& Rendered);
 	void FinishCompare(const FString& Message);
 	void ApplyCamera(const FBW1CameraRaw& Cam, float Alpha);
+	void ApplyLight();
 	void ApplyEntities(TConstArrayView<FBW1EntityRaw> Entities);
 	void ForwardMouse();
 	void SetShowOriginal(bool bOn);

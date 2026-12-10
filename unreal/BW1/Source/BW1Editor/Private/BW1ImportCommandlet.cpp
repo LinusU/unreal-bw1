@@ -255,6 +255,9 @@ namespace BW1Import
 		if (Blend == EObjectBlend::Masked)
 		{
 			UMaterialEditingLibrary::ConnectMaterialProperty(Tex, TEXT("A"), MP_OpacityMask);
+			// Mostly leaves: let light through, or the side away from the sun is black.
+			M->SetShadingModel(MSM_TwoSidedFoliage);
+			UMaterialEditingLibrary::ConnectMaterialProperty(Mul, TEXT(""), MP_SubsurfaceColor);
 		}
 		else if (Blend == EObjectBlend::Translucent)
 		{
@@ -634,6 +637,11 @@ int32 UBW1ImportCommandlet::Main(const FString& Params)
 		MakeObjectMaterial(TEXT("M_ObjectTranslucentDraped"), EObjectBlend::Translucent, &Heights),
 		MakeObjectMaterial(TEXT("M_ObjectAdditiveDraped"), EObjectBlend::Additive, &Heights),
 	};
+	// Quick enough to iterate on materials: the meshes and the map keep theirs.
+	if (FParse::Param(*Params, TEXT("MaterialsOnly")))
+	{
+		return 0;
+	}
 	UTexture2D* Albedo = ImportTexture(LandDir / Land->GetStringField(TEXT("albedo")), LandPath, TEXT("T_MacroAlbedo"), true);
 	TArray<TPair<FName, UTexture2D*>> Layers;
 	TArray<FString> WeightFiles;
