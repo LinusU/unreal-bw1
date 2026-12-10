@@ -29,6 +29,11 @@
 #include "Materials/MaterialExpressionConstant3Vector.h"
 #include "Materials/MaterialExpressionCustom.h"
 #include "Materials/MaterialExpressionMultiply.h"
+#include "Materials/MaterialExpressionCameraPositionWS.h"
+#include "Materials/MaterialExpressionCameraVectorWS.h"
+#include "Materials/MaterialExpressionPerInstanceCustomData.h"
+#include "Materials/MaterialExpressionPixelNormalWS.h"
+#include "Materials/MaterialExpressionVertexInterpolator.h"
 #include "Materials/MaterialExpressionPixelDepth.h"
 #include "Materials/MaterialExpressionScalarParameter.h"
 #include "Materials/MaterialExpressionSingleLayerWaterMaterialOutput.h"
@@ -383,6 +388,94 @@ namespace BW1Import
 		return M;
 	}
 
+	/** An additive, unlit material for glows. */
+	UMaterial* NewGlowMaterial(const FString& Name)
+	{
+		UMaterial* M = NewAsset<UMaterial>(FString(Root) / TEXT("Materials"), Name);
+		M->SetShadingModel(MSM_Unlit);
+		M->BlendMode = BLEND_Additive;
+		return M;
+	}
+
+	/**
+	 * One mote of a sparkle, drawn as a small glowing ball. The material alone moves
+	 * it: each instance rises in a slow spiral, grows, fades and starts over. Its
+	 * custom data says when it starts, where around the column and how far out.
+	 */
+	void MakeMoteMaterial()
+	{
+		UMaterial* M = NewGlowMaterial(TEXT("M_FxMote"));
+		M->bUsedWithInstancedStaticMeshes = true;
+
+		auto* Data = Expr<UMaterialExpressionPerInstanceCustomData3Vector>(M, -1400, 0);
+		Data->DataIndex = 0;
+		auto* Time = Expr<UMaterialExpressionTime>(M, -1400, 150);
+		auto Scalar = [M](const TCHAR* Name, float Default, int32 Y)
+		{
+			auto* P = Expr<UMaterialExpressionScalarParameter>(M, -1400, Y);
+			P->ParameterName = Name;
+			P->DefaultValue = Default;
+			return P;
+		};
+		auto* Radius = Scalar(TEXT("Radius"), 90.f, 250);
+		auto* Height = Scalar(TEXT("Height"), 500.f, 330);
+		auto* Period = Scalar(TEXT("Period"), 3.f, 410);
+
+		auto* WorldPos = Expr<UMaterialExpressionWorldPosition>(M, -1400, 500);
+		auto* Zero = Expr<UMaterialExpressionConstant3Vector>(M, -1400, 600);
+		Zero->Constant = FLinearColor(0.f, 0.f, 0.f);
+		auto* Centre = Expr<UMaterialExpressionTransformPosition>(M, -1150, 600);
+		Centre->TransformSourceType = TRANSFORMPOSSOURCE_Instance;
+		Centre->TransformType = TRANSFORMPOSSOURCE_World;
+		Centre->Input.Connect(0, Zero);
+
+		auto* Eye = Expr<UMaterialExpressionCameraPositionWS>(M, -1150, 700);
+
+		auto* Move = Custom(M, -700, 200,
+			TEXT("float age = frac(T / Period + Data.x);\n")
+			TEXT("float angle = Data.y * 6.2831853 + age * 3.5;\n")
+			TEXT("float r = Radius * Data.z * (1.0 - 0.5 * age);\n")
+			// Far away a mote would be smaller than a pixel and vanish.
+			TEXT("float grow = sin(age * 3.1415927) * max(1.0, distance(Eye, Centre) / 3500.0);\n")
+			TEXT("return float3(cos(angle) * r, sin(angle) * r, age * Height) + (Centre - WorldPos) * (1.0 - grow);"),
+			CMOT_Float3, { TEXT("Data"), TEXT("T"), TEXT("Radius"), TEXT("Height"), TEXT("Period"), TEXT("WorldPos"), TEXT("Centre"), TEXT("Eye") });
+		UMaterialExpression* const MoveInputs[] = { Data, Time, Radius, Height, Period, WorldPos, Centre, Eye };
+		for (int32 i = 0; i < UE_ARRAY_COUNT(MoveInputs); ++i)
+		{
+			Move->Inputs[i].Input.Connect(0, MoveInputs[i]);
+		}
+		UMaterialEditingLibrary::ConnectMaterialProperty(Move, TEXT(""), MP_WorldPositionOffset);
+
+		// Custom data only exists per vertex, so work the life cycle out there.
+		auto* Life = Custom(M, -900, -150,
+			TEXT("float age = frac(T / Period + Data.x);\n")
+			TEXT("return sin(age * 3.1415927) * (0.65 + 0.35 * sin(T * 8.0 + Data.y * 40.0));"),
+			CMOT_Float1, { TEXT("Data"), TEXT("T"), TEXT("Period") });
+		Life->Inputs[0].Input.Connect(0, Data);
+		Life->Inputs[1].Input.Connect(0, Time);
+		Life->Inputs[2].Input.Connect(0, Period);
+		auto* Passed = Expr<UMaterialExpressionVertexInterpolator>(M, -650, -150);
+		Passed->Input.Connect(0, Life);
+
+		auto* Color = Expr<UMaterialExpressionVectorParameter>(M, -700, -400);
+		Color->ParameterName = TEXT("Color");
+		Color->DefaultValue = FLinearColor(1.f, 0.7f, 0.25f);
+		auto* Normal = Expr<UMaterialExpressionPixelNormalWS>(M, -700, -300);
+		auto* View = Expr<UMaterialExpressionCameraVectorWS>(M, -700, -230);
+		auto* Glow = Custom(M, -350, -300,
+			TEXT("float core = pow(saturate(dot(Normal, View)), 4.0);\n")
+			TEXT("return Color * core * Life * 14.0;"),
+			CMOT_Float3, { TEXT("Color"), TEXT("Normal"), TEXT("View"), TEXT("Life") });
+		UMaterialExpression* const GlowInputs[] = { Color, Normal, View, Passed };
+		for (int32 i = 0; i < UE_ARRAY_COUNT(GlowInputs); ++i)
+		{
+			Glow->Inputs[i].Input.Connect(0, GlowInputs[i]);
+		}
+		UMaterialEditingLibrary::ConnectMaterialProperty(Glow, TEXT(""), MP_EmissiveColor);
+		UMaterialEditingLibrary::RecompileMaterial(M);
+		Save(M);
+	}
+
 	struct FMaterialKey
 	{
 		FString Texture;
@@ -594,6 +687,7 @@ int32 UBW1ImportCommandlet::Main(const FString& Params)
 	Imp.Masters[int32(EObjectBlend::Translucent)] = MakeObjectMaterial(TEXT("M_ObjectTranslucent"), EObjectBlend::Translucent);
 	Imp.Masters[int32(EObjectBlend::Additive)] = MakeObjectMaterial(TEXT("M_ObjectAdditive"), EObjectBlend::Additive);
 	UMaterial* Water = MakeWaterMaterial();
+	MakeMoteMaterial();
 
 	// Meshes.
 	TArray<UStaticMesh*> Meshes;

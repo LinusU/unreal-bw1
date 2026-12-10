@@ -7,6 +7,7 @@
 #include "BW1Bridge.h"
 #include "BW1World.generated.h"
 
+class ABW1Effect;
 class UCameraComponent;
 class UInstancedStaticMeshComponent;
 class UMaterialInterface;
@@ -138,6 +139,8 @@ private:
 	void ApplyCamera(const FBW1CameraRaw& Cam, float Alpha);
 	void ApplyLight();
 	void ApplyEntities(TConstArrayView<FBW1EntityRaw> Entities);
+	/** Spawn, move and remove the glows that belong to some of these entities. */
+	void ApplyEffects(TConstArrayView<FBW1EntityRaw> Entities);
 	void ForwardMouse();
 	void SetShowOriginal(bool bOn);
 	void ShapeWindow();
@@ -147,6 +150,9 @@ private:
 
 	TUniquePtr<FBW1Bridge> Bridge;
 	TMap<int32, TObjectPtr<UInstancedStaticMeshComponent>> MeshComponents;
+	/** By entity id. */
+	UPROPERTY(Transient)
+	TMap<uint32, TObjectPtr<ABW1Effect>> Effects;
 
 	uint64 LastFrame = 0;
 	FBW1CameraRaw PrevCamera = {};

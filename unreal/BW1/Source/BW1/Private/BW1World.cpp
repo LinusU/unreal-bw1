@@ -1,5 +1,7 @@
 #include "BW1World.h"
 
+#include "BW1Effect.h"
+
 #include "HAL/IConsoleManager.h"
 #include "Kismet/KismetSystemLibrary.h"
 
@@ -319,8 +321,46 @@ void ABW1World::DrapeOverTerrain(UInstancedStaticMeshComponent* Component)
 	}
 }
 
+void ABW1World::ApplyEffects(TConstArrayView<FBW1EntityRaw> Entities)
+{
+	TSet<uint32> Seen;
+	for (const FBW1EntityRaw& E : Entities)
+	{
+		// The game's quest scrolls (AllMeshes.h MSH_I_MINISCROLL_*), plain and active.
+		FLinearColor Color;
+		switch (E.Mesh)
+		{
+			case 315: case 316: Color = FLinearColor(1.f, 0.45f, 0.18f); break; // bronze
+			case 317: case 318: Color = FLinearColor(1.f, 0.68f, 0.2f); break; // gold
+			case 319: case 320: Color = FLinearColor(0.55f, 0.75f, 1.f); break; // silver
+			default: continue;
+		}
+		const FVector Origin(E.Origin[0], E.Origin[1], E.Origin[2]);
+		Seen.Add(E.Id);
+		TObjectPtr<ABW1Effect>& Effect = Effects.FindOrAdd(E.Id);
+		if (!Effect)
+		{
+			Effect = GetWorld()->SpawnActor<ABW1Effect>(Origin, FRotator::ZeroRotator);
+			Effect->Setup(EBW1Effect::Sparkle, Color);
+		}
+		Effect->SetActorLocation(Origin);
+	}
+	for (auto It = Effects.CreateIterator(); It; ++It)
+	{
+		if (!Seen.Contains(It.Key()))
+		{
+			if (It.Value())
+			{
+				It.Value()->Destroy();
+			}
+			It.RemoveCurrent();
+		}
+	}
+}
+
 void ABW1World::ApplyEntities(TConstArrayView<FBW1EntityRaw> Entities)
 {
+	ApplyEffects(Entities);
 	TMap<int32, TArray<FTransform>> ByMesh;
 	for (const FBW1EntityRaw& E : Entities)
 	{
