@@ -35,13 +35,15 @@ pub fn to_unreal(p: [f32; 3], scale: f32) -> [f32; 3] {
 }
 
 /// Flatten a mesh into sections in its rest pose: boned vertices are moved by
-/// their bone's model matrix; submeshes for every LOD (or the first) are used.
+/// their bone's model matrix; submeshes of the most detailed LOD are used.
 /// Submeshes with a build status (scaffolding) are left out: they belong to a
 /// building only while it is being built.
 pub fn bake(mesh: &l3d::Mesh) -> Vec<Section> {
     let mut out = Vec::new();
-    let all_lods: Vec<&l3d::Submesh> = mesh.submeshes.iter().filter(|s| s.lod_mask() == 7 && s.status() == 0).collect();
-    let chosen: Vec<&l3d::Submesh> = if all_lods.is_empty() { mesh.submeshes.iter().take(1).collect() } else { all_lods };
+    // Bit 0 of the LOD mask is the closest range. Meshes with levels of detail
+    // (bushes) list the coarsest, a flat card, first.
+    let closest: Vec<&l3d::Submesh> = mesh.submeshes.iter().filter(|s| s.lod_mask() & 1 != 0 && s.status() == 0).collect();
+    let chosen: Vec<&l3d::Submesh> = if closest.is_empty() { mesh.submeshes.iter().take(1).collect() } else { closest };
     for sub in chosen {
         let bone_mats = bone_matrices(&sub.bones);
         for prim in &sub.primitives {
