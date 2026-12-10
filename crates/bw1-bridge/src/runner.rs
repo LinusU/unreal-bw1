@@ -24,6 +24,9 @@ pub struct Shared {
     pub frame: Option<Arc<crate::session::Frame>>,
     /// Bumped for every new `frame`.
     pub frame_serial: u64,
+    /// The guest is stopped after a presented frame, and `frame` and `snapshot` are
+    /// both of that frame (see [`Runner::set_hold`]).
+    pub held: bool,
 }
 
 /// Guest seconds between snapshots: at most 30 a second, which only matters when the
@@ -36,6 +39,7 @@ pub struct Runner {
     input: Sender<Value>,
     stop: Arc<AtomicBool>,
     original: Arc<AtomicBool>,
+    hold: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -45,23 +49,37 @@ impl Runner {
         let (tx, rx) = channel();
         let stop = Arc::new(AtomicBool::new(false));
         let original = Arc::new(AtomicBool::new(false));
+        let hold = Arc::new(AtomicBool::new(false));
         let thread = {
-            let (shared, stop, original) = (shared.clone(), stop.clone(), original.clone());
+            let (shared, stop, original, hold) = (shared.clone(), stop.clone(), original.clone(), hold.clone());
             std::thread::Builder::new()
                 .name("bw1-drydock".into())
                 .spawn(move || {
-                    if let Err(e) = run(cfg, &shared, rx, &stop, &original) {
+                    if let Err(e) = run(cfg, &shared, rx, &stop, &original, &hold) {
                         shared.lock().unwrap().error = Some(format!("{e:#}"));
                     }
                 })
                 .expect("spawn bridge thread")
         };
-        Self { shared, input: tx, stop, original, thread: Some(thread) }
+        Self { shared, input: tx, stop, original, hold, thread: Some(thread) }
     }
 
     /// Also capture the game's own frames (costs a PNG round trip per frame).
     pub fn set_original(&self, on: bool) {
         self.original.store(on, Ordering::Relaxed);
+    }
+
+    /// Stop the guest after its next frame, publishing that frame and its snapshot
+    /// together, until turned off again. Input stays queued meanwhile.
+    pub fn set_hold(&self, on: bool) {
+        // Cleared before asking and after releasing, so it never reports an old hold.
+        if on {
+            self.shared().held = false;
+        }
+        self.hold.store(on, Ordering::Relaxed);
+        if !on {
+            self.shared().held = false;
+        }
     }
 
     pub fn shared(&self) -> std::sync::MutexGuard<'_, Shared> {
@@ -82,13 +100,24 @@ impl Drop for Runner {
     }
 }
 
-fn run(cfg: Config, shared: &Mutex<Shared>, input: Receiver<Value>, stop: &AtomicBool, original: &AtomicBool) -> Result<()> {
+fn run(cfg: Config, shared: &Mutex<Shared>, input: Receiver<Value>, stop: &AtomicBool, original: &AtomicBool, hold: &AtomicBool) -> Result<()> {
     let mut s = Session::open(&cfg)?;
-    let wall0 = Instant::now();
+    let mut wall0 = Instant::now();
     let virt0 = s.virtual_s;
     let (mut speed_wall, mut speed_virt) = (Instant::now(), s.virtual_s);
     let mut last_snapshot = f64::NEG_INFINITY;
+    // When the current hold began.
+    let mut held_since: Option<Instant> = None;
     while !stop.load(Ordering::Relaxed) {
+        if let Some(since) = held_since {
+            if hold.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            }
+            // The held time is not time the guest has to catch up on.
+            wall0 += since.elapsed();
+            held_since = None;
+        }
         let events: Vec<Value> = input.try_iter().collect();
         s.input(events)?;
 
@@ -107,6 +136,19 @@ fn run(cfg: Config, shared: &Mutex<Shared>, input: Receiver<Value>, stop: &Atomi
                 sh.error = Some(format!("the game halted: {halt}"));
             }
             break;
+        }
+        if presented && hold.load(Ordering::Relaxed) {
+            let frame = Arc::new(s.frame()?);
+            let snap = Arc::new(s.snapshot()?);
+            last_snapshot = s.virtual_s;
+            let mut sh = shared.lock().unwrap();
+            sh.screen = (frame.width, frame.height);
+            sh.frame = Some(frame);
+            sh.frame_serial += 1;
+            sh.snapshot = Some(snap);
+            sh.held = true;
+            held_since = Some(Instant::now());
+            continue;
         }
         // The game's own frame: every presented frame, in menus and loading too.
         if presented && original.load(Ordering::Relaxed) {

@@ -176,6 +176,25 @@ pub unsafe extern "C" fn bw1_set_original(h: *mut Handle, on: i32) {
     unsafe { &*h }.runner.set_original(on != 0);
 }
 
+/// Stop the guest after its next frame (see [`bw1_held`]), or let it run again.
+///
+/// # Safety
+/// `h` from [`bw1_start`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bw1_set_hold(h: *mut Handle, on: i32) {
+    unsafe { &*h }.runner.set_hold(on != 0);
+}
+
+/// 1 once the guest is stopped: [`bw1_poll`] and [`bw1_frame`] then give the same
+/// guest frame.
+///
+/// # Safety
+/// `h` from [`bw1_start`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bw1_held(h: *mut Handle) -> i32 {
+    unsafe { &*h }.runner.shared().held as i32
+}
+
 /// The game's newest own frame as tightly packed RGBA8, or null if there is none
 /// yet. Writes its size and a serial that changes with every new frame. The pixels
 /// stay valid until the next call.

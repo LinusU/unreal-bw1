@@ -46,6 +46,8 @@ TUniquePtr<FBW1Bridge> FBW1Bridge::Start(const FString& LibraryPath, const FStri
 	Resolve(B->KeyFn, TEXT("bw1_key"));
 	Resolve(B->SetOriginalFn, TEXT("bw1_set_original"));
 	Resolve(B->FrameFn, TEXT("bw1_frame"));
+	Resolve(B->SetHoldFn, TEXT("bw1_set_hold"));
+	Resolve(B->HeldFn, TEXT("bw1_held"));
 	if (!bOk)
 	{
 		return nullptr;
@@ -139,6 +141,16 @@ uint32 BW1VirtualKeyFor(const FKey& Key)
 void FBW1Bridge::SetOriginal(bool bOn)
 {
 	SetOriginalFn(Handle, bOn ? 1 : 0);
+}
+
+void FBW1Bridge::SetHold(bool bOn)
+{
+	SetHoldFn(Handle, bOn ? 1 : 0);
+}
+
+bool FBW1Bridge::IsHeld() const
+{
+	return HeldFn(Handle) != 0;
 }
 
 const uint8* FBW1Bridge::Frame(uint32& OutWidth, uint32& OutHeight, uint64& OutSerial)

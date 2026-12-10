@@ -55,6 +55,13 @@ Nothing from the game is committed: all assets are converted from your own insta
 
 6. Open `unreal/BW1/BW1.uproject` and press Play, or run it with `-game`. It starts on the original game's own frames, so the menus, new game, loading and saving all work. Press Tab to switch to this renderer and back. `-BW1Modern` starts on this renderer instead.
 
+## Comparing with the original
+
+Press Cmd+P to save the game's own frame and our render of the same frame to
+`local/compare/<time>/`: `original.png`, `renderer.png`, `side-by-side.png`, and
+`info.json` with the camera, the cursor position and every object drawn. The game
+is paused while the lighting settles, up to about two seconds.
+
 ## How it maps
 
 - B&W units are metres, Y up. Unreal (X, Y, Z) = game (z, x, y) × 100. That is a rotation, so nothing is mirrored.

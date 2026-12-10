@@ -66,6 +66,10 @@ public:
 
 	/** Capture the game's own frames (needed only while they are shown). */
 	void SetOriginal(bool bOn);
+	/** Stop the guest after its next frame, or let it run again. */
+	void SetHold(bool bOn);
+	/** The guest is stopped: Poll and Frame give the same guest frame. */
+	bool IsHeld() const;
 	/** The game's newest own frame (RGBA8, valid until the next call), or null. */
 	const uint8* Frame(uint32& OutWidth, uint32& OutHeight, uint64& OutSerial);
 
@@ -86,6 +90,8 @@ private:
 	void (*KeyFn)(void*, uint32, int32) = nullptr;
 	void (*SetOriginalFn)(void*, int32) = nullptr;
 	const uint8* (*FrameFn)(void*, uint32*, uint32*, uint64*) = nullptr;
+	void (*SetHoldFn)(void*, int32) = nullptr;
+	int32 (*HeldFn)(void*) = nullptr;
 };
 
 /** Windows virtual-key code for an Unreal key, or 0 if the game has no equivalent. */

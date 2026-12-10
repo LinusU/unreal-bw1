@@ -63,6 +63,10 @@ public:
 	UPROPERTY(EditAnywhere, Config, Category = "Black & White")
 	bool bShowOriginal = true;
 
+	/** Where Cmd+P writes comparisons; relative to the project directory. */
+	UPROPERTY(EditAnywhere, Config, Category = "Black & White")
+	FString CompareDirectory = TEXT("../../local/compare");
+
 	/** The world currently receiving input (one per game world). */
 	static ABW1World* Active;
 
@@ -81,6 +85,22 @@ protected:
 	virtual void Tick(float DeltaSeconds) override;
 
 private:
+	/**
+	 * A comparison holds the game after a frame, renders that frame with our renderer
+	 * until the lighting has settled, and saves both.
+	 */
+	enum class ECompare
+	{
+		Idle,
+		AwaitingHold,
+		Settling,
+		AwaitingScreenshot,
+	};
+
+	void StartCompare();
+	void TickCompare();
+	void SaveCompare(int32 Width, int32 Height, const TArray<FColor>& Rendered);
+	void FinishCompare(const FString& Message);
 	void ApplyCamera(const FBW1CameraRaw& Cam, float Alpha);
 	void ApplyEntities(TConstArrayView<FBW1EntityRaw> Entities);
 	void ForwardMouse();
@@ -106,4 +126,14 @@ private:
 	UPROPERTY(Transient)
 	TObjectPtr<UTexture2D> OriginalTexture;
 	uint64 OriginalSerial = 0;
+
+	ECompare Compare = ECompare::Idle;
+	/** Rendered frames left before the screenshot. */
+	int32 CompareFramesLeft = 0;
+	double CompareDeadline = 0.0;
+	bool bCompareFromOriginal = false;
+	/** Cursor in the game picture (0..1) when the comparison was asked for. */
+	FVector2D CompareCursor = FVector2D(-1.0, -1.0);
+	TArray<FBW1EntityRaw> CompareEntities;
+	FDelegateHandle ScreenshotHandle;
 };

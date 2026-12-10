@@ -11,6 +11,9 @@
 #include "Engine/GameViewportClient.h"
 #include "Engine/StaticMesh.h"
 #include "Engine/World.h"
+#include "HAL/FileManager.h"
+#include "ImageUtils.h"
+#include "UnrealClient.h"
 #include "GameFramework/PlayerController.h"
 #include "Misc/FileHelper.h"
 #include "Misc/Paths.h"
@@ -81,6 +84,7 @@ void ABW1World::BeginPlay()
 
 void ABW1World::EndPlay(const EEndPlayReason::Type Reason)
 {
+	UGameViewportClient::OnScreenshotCaptured().Remove(ScreenshotHandle);
 	Bridge.Reset();
 	if (Active == this)
 	{
@@ -101,6 +105,8 @@ void ABW1World::Tick(float DeltaSeconds)
 	if (Bridge)
 	{
 		TConstArrayView<FBW1EntityRaw> Entities;
+		// Asked before polling, so a held game's poll is of the held frame.
+		const bool bHeld = Compare == ECompare::AwaitingHold && Bridge->IsHeld();
 		const EBW1Poll Poll = Bridge->Poll(Status, Entities);
 		if (Poll == EBW1Poll::Exited)
 		{
@@ -144,6 +150,15 @@ void ABW1World::Tick(float DeltaSeconds)
 			LastFrame = Status.Frame;
 			ApplyEntities(Entities);
 		}
+		if (bHeld && Poll == EBW1Poll::Running)
+		{
+			// Show exactly the held camera, not a blend towards it.
+			PrevCamera = NextCamera = Status.Camera;
+			CompareEntities = Entities;
+			Compare = ECompare::Settling;
+			// Lumen and streaming need longer if we were not rendering the world.
+			CompareFramesLeft = bCompareFromOriginal ? 120 : 30;
+		}
 		if (LastFrame != 0)
 		{
 			const float Alpha = FMath::Clamp(float((FPlatformTime::Seconds() - CameraBlendStart) / CameraBlendDuration), 0.f, 1.f);
@@ -159,8 +174,10 @@ void ABW1World::Tick(float DeltaSeconds)
 			ForwardMouse();
 		}
 	}
+	TickCompare();
 
-	if (GEngine && (bShowStats || !Error.IsEmpty()))
+	// Kept out of comparison screenshots.
+	if (GEngine && Compare == ECompare::Idle && (bShowStats || !Error.IsEmpty()))
 	{
 		const FString Text = !Error.IsEmpty()
 			? FString::Printf(TEXT("Black & White bridge: %s"), *Error)
@@ -389,10 +406,18 @@ bool ABW1World::HandleKey(const FKey& Key, EInputEvent Event)
 		return false;
 	}
 	const bool bDown = Event == IE_Pressed;
+	// Ours: Cmd+P saves the game's frame and our render of it.
+	const UGameViewportClient* VC = GetWorld()->GetGameViewport();
+	if (Key == EKeys::P && bDown && VC && VC->Viewport
+		&& (VC->Viewport->KeyState(EKeys::LeftCommand) || VC->Viewport->KeyState(EKeys::RightCommand)))
+	{
+		StartCompare();
+		return true;
+	}
 	if (Key == EKeys::Tab)
 	{
 		// Ours: switches between this renderer and the game's own frames.
-		if (bDown)
+		if (bDown && Compare == ECompare::Idle)
 		{
 			SetShowOriginal(!bShowOriginal);
 		}
@@ -419,4 +444,154 @@ bool ABW1World::HandleKey(const FKey& Key, EInputEvent Event)
 		return true;
 	}
 	return false;
+}
+
+void ABW1World::StartCompare()
+{
+	if (!Bridge || Compare != ECompare::Idle)
+	{
+		return;
+	}
+	UGameViewportClient* VC = GetWorld()->GetGameViewport();
+	FVector2D Mouse;
+	CompareCursor = FVector2D(-1.0, -1.0);
+	if (VC && VC->Viewport && VC->GetMousePosition(Mouse))
+	{
+		const FBox2D Rect = GameRect(VC->Viewport->GetSizeXY());
+		CompareCursor = (Mouse - Rect.Min) / Rect.GetSize();
+	}
+	bCompareFromOriginal = bShowOriginal;
+	if (bShowOriginal)
+	{
+		SetShowOriginal(false);
+	}
+	Bridge->SetHold(true);
+	Compare = ECompare::AwaitingHold;
+	CompareDeadline = FPlatformTime::Seconds() + 10.0;
+}
+
+void ABW1World::TickCompare()
+{
+	if (Compare == ECompare::Idle)
+	{
+		return;
+	}
+	if (!Bridge || FPlatformTime::Seconds() > CompareDeadline)
+	{
+		FinishCompare(TEXT("Comparison failed: the game presented no frame"));
+		return;
+	}
+	if (Compare == ECompare::Settling && --CompareFramesLeft <= 0)
+	{
+		Compare = ECompare::AwaitingScreenshot;
+		ScreenshotHandle = UGameViewportClient::OnScreenshotCaptured().AddUObject(this, &ABW1World::SaveCompare);
+		FScreenshotRequest::RequestScreenshot(/*bShowUI=*/false);
+	}
+}
+
+void ABW1World::SaveCompare(int32 Width, int32 Height, const TArray<FColor>& Rendered)
+{
+	if (Compare != ECompare::AwaitingScreenshot || !Bridge)
+	{
+		return;
+	}
+	uint32 GameW = 0, GameH = 0;
+	uint64 Serial = 0;
+	const uint8* Pixels = Bridge->Frame(GameW, GameH, Serial);
+	const UGameViewportClient* VC = GetWorld()->GetGameViewport();
+	if (!Pixels || !VC || !VC->Viewport || Rendered.Num() != Width * Height)
+	{
+		FinishCompare(TEXT("Comparison failed: nothing to save"));
+		return;
+	}
+
+	TArray<FColor> Original;
+	Original.SetNumUninitialized(GameW * GameH);
+	for (int32 i = 0; i < Original.Num(); ++i)
+	{
+		Original[i] = FColor(Pixels[i * 4], Pixels[i * 4 + 1], Pixels[i * 4 + 2], 255);
+	}
+
+	// Cut our picture out of any letterbox bars.
+	const FBox2D Rect = GameRect(FIntPoint(Width, Height));
+	const int32 X0 = FMath::Clamp(FMath::RoundToInt(Rect.Min.X), 0, Width - 1);
+	const int32 Y0 = FMath::Clamp(FMath::RoundToInt(Rect.Min.Y), 0, Height - 1);
+	const int32 W = FMath::Clamp(FMath::RoundToInt(Rect.GetSize().X), 1, Width - X0);
+	const int32 H = FMath::Clamp(FMath::RoundToInt(Rect.GetSize().Y), 1, Height - Y0);
+	TArray<FColor> Ours;
+	Ours.SetNumUninitialized(W * H);
+	for (int32 y = 0; y < H; ++y)
+	{
+		for (int32 x = 0; x < W; ++x)
+		{
+			FColor C = Rendered[(Y0 + y) * Width + X0 + x];
+			C.A = 255;
+			Ours[y * W + x] = C;
+		}
+	}
+
+	// Side by side: the original (left) scaled to the height of ours.
+	const int32 ScaledW = FMath::RoundToInt(float(GameW) * H / GameH);
+	TArray<FColor> Scaled;
+	Scaled.SetNumUninitialized(ScaledW * H);
+	FImageUtils::ImageResize(GameW, GameH, Original, ScaledW, H, Scaled, /*bLinearSpace=*/false);
+	const int32 Gap = 8;
+	const int32 BothW = ScaledW + Gap + W;
+	TArray<FColor> Both;
+	Both.Init(FColor::Magenta, BothW * H);
+	for (int32 y = 0; y < H; ++y)
+	{
+		FMemory::Memcpy(&Both[y * BothW], &Scaled[y * ScaledW], ScaledW * sizeof(FColor));
+		FMemory::Memcpy(&Both[y * BothW + ScaledW + Gap], &Ours[y * W], W * sizeof(FColor));
+	}
+
+	const FString Dir = ResolveProjectPath(CompareDirectory) / FDateTime::Now().ToString(TEXT("%Y%m%d-%H%M%S"));
+	IFileManager::Get().MakeDirectory(*Dir, /*Tree=*/true);
+	auto Save = [&Dir](const TCHAR* Name, const TArray<FColor>& Data, int32 SizeX, int32 SizeY)
+	{
+		return FImageUtils::SaveImageByExtension(*(Dir / Name), FImageView(Data.GetData(), SizeX, SizeY));
+	};
+	bool bOk = Save(TEXT("original.png"), Original, GameW, GameH);
+	bOk &= Save(TEXT("renderer.png"), Ours, W, H);
+	bOk &= Save(TEXT("side-by-side.png"), Both, BothW, H);
+
+	// What was on screen, to trace a visual problem to a mesh. Positions are Unreal cm.
+	const FBW1CameraRaw& Cam = Status.Camera;
+	FString Info = FString::Printf(TEXT("{\n  \"frame\": %llu,\n  \"virtual_s\": %.3f,\n  \"cursor\": [%.4f, %.4f],\n")
+		TEXT("  \"camera\": { \"eye\": [%.1f, %.1f, %.1f], \"focus\": [%.1f, %.1f, %.1f], \"fov_deg\": %.2f },\n  \"entities\": ["),
+		Status.Frame, Status.VirtualSeconds, CompareCursor.X, CompareCursor.Y,
+		Cam.Eye[0], Cam.Eye[1], Cam.Eye[2], Cam.Focus[0], Cam.Focus[1], Cam.Focus[2], Cam.FovDeg);
+	for (int32 i = 0; i < CompareEntities.Num(); ++i)
+	{
+		const FBW1EntityRaw& E = CompareEntities[i];
+		const UStaticMesh* Mesh = Meshes.IsValidIndex(E.Mesh) ? Meshes[E.Mesh].Get() : nullptr;
+		Info += FString::Printf(TEXT("%s\n    { \"mesh\": %d, \"asset\": \"%s\", \"type\": %u, \"id\": %u, \"origin\": [%.1f, %.1f, %.1f] }"),
+			i ? TEXT(",") : TEXT(""), E.Mesh, Mesh ? *Mesh->GetName() : TEXT(""), E.ObjectType, E.Id,
+			E.Origin[0], E.Origin[1], E.Origin[2]);
+	}
+	Info += TEXT("\n  ]\n}\n");
+	bOk &= FFileHelper::SaveStringToFile(Info, *(Dir / TEXT("info.json")));
+
+	FinishCompare(bOk ? FString::Printf(TEXT("Saved comparison to %s"), *Dir)
+		: FString::Printf(TEXT("Comparison failed: could not write to %s"), *Dir));
+}
+
+void ABW1World::FinishCompare(const FString& Message)
+{
+	UGameViewportClient::OnScreenshotCaptured().Remove(ScreenshotHandle);
+	Compare = ECompare::Idle;
+	CompareEntities.Empty();
+	if (Bridge)
+	{
+		Bridge->SetHold(false);
+		if (bCompareFromOriginal)
+		{
+			SetShowOriginal(true);
+		}
+	}
+	UE_LOG(LogBW1, Display, TEXT("%s"), *Message);
+	if (GEngine)
+	{
+		GEngine->AddOnScreenDebugMessage(int32(GetUniqueID()) + 1, 4.f, FColor::Green, Message);
+	}
 }
