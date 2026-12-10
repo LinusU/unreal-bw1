@@ -47,6 +47,22 @@ const FIELD_MAX_SINK: f32 = -0.8;
 const TOTEM_STATUE_VTABLE: u32 = 0x008E_029C;
 const TOTEM_STATUE_BASE: u32 = 0x8C;
 
+/// Vtable of `TownDesireFlags`: its `Draw` only raises a flag once the town has a
+/// storage pit to fly it from and the desire is strong enough.
+const FLAG_VTABLE: u32 = 0x008E_9B6C;
+/// Flag members: desire index, town, how far the flag is raised.
+const FLAG_DESIRE: u32 = 0x5C;
+const FLAG_TOWN: u32 = 0x64;
+const FLAG_LEVEL: u32 = 0x68;
+const FLAG_SIZE: usize = 0x6C;
+const TOWN_STORAGE_PIT: u32 = 0x30;
+/// Bit 0 of this `GameThing` byte is set once it is no longer available.
+const THING_GONE: u32 = 0xA;
+/// Per-desire info records and the level a flag first shows at.
+const DESIRE_INFO: u32 = 0x00DA_2930;
+const DESIRE_INFO_SIZE: u32 = 0x90;
+const DESIRE_INFO_THRESHOLD: u32 = 0x14;
+
 // Object
 const OBJ_INFO: usize = 0x28;
 const OBJ_SERIAL: usize = 0x3C;
@@ -195,6 +211,7 @@ impl Reader {
         }
 
         let fields = self.fields(dd, &objects, &obj_mem)?;
+        let flags = Self::flags(dd, &objects, &obj_mem)?;
 
         let mut out = Vec::with_capacity(pieces.len());
         for &(o, g) in &pieces {
@@ -211,10 +228,17 @@ impl Reader {
                 continue; // DontDraw
             }
             let Some(mb) = g3d_mem.bytes(g + G3D_MATRIX as u32, 48) else { continue };
+            let scale = match flags.get(&o) {
+                Some(None) => continue,
+                Some(&Some(scale)) => scale,
+                None => 1.0,
+            };
             let mut matrix = [0f32; 12];
             for (k, m) in matrix.iter_mut().enumerate() {
                 *m = f32::from_le_bytes(mb[k * 4..k * 4 + 4].try_into().unwrap());
             }
+            // The first nine are the axes; the rest is the position.
+            matrix[..9].iter_mut().for_each(|m| *m *= scale);
             let morph = g3d_mem.u32(g).is_some_and(|v| MORPH_VTABLES.contains(&v));
             let mesh_ptr = g3d_mem.u32(g + G3D_MESH as u32).unwrap_or(0);
             let mesh = match self.mesh_index.get(&mesh_ptr) {
@@ -225,6 +249,43 @@ impl Reader {
             let (object_type, name) = self.info_cache.get(&info).cloned().unwrap_or((u32::MAX, String::new()));
             self.names.entry(object_type).or_insert(name);
             out.push(Entity { id: o, serial: obj_mem.u32(o + OBJ_SERIAL as u32).unwrap_or(0), mesh, mesh_ptr, matrix, object_type, morph, sink });
+        }
+        Ok(out)
+    }
+
+    /// For each drawn desire flag: `None` if it is not up, else its size while it grows.
+    fn flags(dd: &mut Drydock, objects: &[u32], obj_mem: &Gather) -> Result<HashMap<u32, Option<f32>>> {
+        let flags: Vec<u32> = objects.iter().copied().filter(|&o| obj_mem.u32(o) == Some(FLAG_VTABLE)).collect();
+        let mem = Gather::read(dd, flags.iter().map(|&p| (p, FLAG_SIZE)))?;
+        let mut pits: HashMap<u32, bool> = HashMap::new();
+        let mut thresholds: HashMap<u32, f32> = HashMap::new();
+        let mut out = HashMap::new();
+        for f in flags {
+            let (Some(desire), Some(town), Some(level)) =
+                (mem.u32(f + FLAG_DESIRE), mem.u32(f + FLAG_TOWN), mem.u32(f + FLAG_LEVEL).map(f32::from_bits))
+            else {
+                continue;
+            };
+            let has_pit = match pits.get(&town) {
+                Some(&v) => v,
+                None => {
+                    let pit = if town == 0 { 0 } else { dd.read_u32(town + TOWN_STORAGE_PIT)? };
+                    let v = pit != 0 && dd.read(pit + THING_GONE, 1)?.first().is_some_and(|b| b & 1 == 0);
+                    pits.insert(town, v);
+                    v
+                }
+            };
+            let threshold = match thresholds.get(&desire) {
+                Some(&v) => v,
+                None => {
+                    let v = f32::from_bits(dd.read_u32(DESIRE_INFO + desire * DESIRE_INFO_SIZE + DESIRE_INFO_THRESHOLD)?);
+                    thresholds.insert(desire, v);
+                    v
+                }
+            };
+            let full = (1.0 - threshold) * 0.2;
+            let scale = if level < full { (level - threshold) / (full - threshold) } else { 1.0 };
+            out.insert(f, (has_pit && level >= threshold).then_some(scale));
         }
         Ok(out)
     }
