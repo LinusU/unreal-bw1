@@ -26,6 +26,22 @@ const GAME: u32 = 0x00D0_195C;
 /// `GLandscape::Filename`.
 const LAND_FILENAME: u32 = 0x00D9_9580;
 
+/// Vtable of `Field`: its `Draw` leaves an empty field out and sinks a young crop into
+/// the ground, putting the matrix back before we can read it.
+const FIELD_VTABLE: u32 = 0x008D_9B7C;
+/// Global compared with a field's growth: below it nothing shows.
+const FIELD_MIN_GROWTH: u32 = 0x00D4_D6C0;
+/// `Field` members: food, growth, the animated sink (0 grown, -1 none), type info.
+const FIELD_FOOD: u32 = 0xD0;
+const FIELD_GROWTH: u32 = 0xDC;
+const FIELD_SINK: u32 = 0xE8;
+const FIELD_INFO: u32 = 0x120;
+const FIELD_SIZE: usize = 0x124;
+/// `GFieldTypeInfo`: the food a field needs for its crop, a quarter of which shows.
+const FIELD_INFO_FOOD: u32 = 0x120;
+/// The deepest `Field::Draw` lowers a crop, as a fraction of its height.
+const FIELD_MAX_SINK: f32 = -0.8;
+
 // Object
 const OBJ_INFO: usize = 0x28;
 const OBJ_SERIAL: usize = 0x3C;
@@ -66,6 +82,8 @@ pub struct Entity {
     pub object_type: u32,
     /// Draped over the terrain (see [`MORPH_VTABLES`]).
     pub morph: bool,
+    /// How far to lower the object, as a (negative) fraction of its mesh's height.
+    pub sink: f32,
 }
 
 #[derive(Clone, Debug, Default, serde::Serialize)]
@@ -162,11 +180,18 @@ impl Reader {
             }
         }
 
+        let fields = self.fields(dd, &objects, &obj_mem)?;
+
         let mut out = Vec::with_capacity(objects.len());
         for (&o, &g) in objects.iter().zip(&g3d_ptrs) {
             if g == 0 {
                 continue;
             }
+            let sink = match fields.get(&o) {
+                Some(None) => continue,
+                Some(&Some(sink)) => sink,
+                None => 0.0,
+            };
             let Some(flags2) = g3d_mem.u32(g + G3D_FLAGS2 as u32) else { continue };
             if (flags2 >> 4) & 1 != 0 {
                 continue; // DontDraw
@@ -185,7 +210,35 @@ impl Reader {
             let info = obj_mem.u32(o + OBJ_INFO as u32).unwrap_or(0);
             let (object_type, name) = self.info_cache.get(&info).cloned().unwrap_or((u32::MAX, String::new()));
             self.names.entry(object_type).or_insert(name);
-            out.push(Entity { id: o, serial: obj_mem.u32(o + OBJ_SERIAL as u32).unwrap_or(0), mesh, mesh_ptr, matrix, object_type, morph });
+            out.push(Entity { id: o, serial: obj_mem.u32(o + OBJ_SERIAL as u32).unwrap_or(0), mesh, mesh_ptr, matrix, object_type, morph, sink });
+        }
+        Ok(out)
+    }
+
+    /// For each drawn field: `None` if its crop is not shown, else how far it is sunk.
+    fn fields(&mut self, dd: &mut Drydock, objects: &[u32], obj_mem: &Gather) -> Result<HashMap<u32, Option<f32>>> {
+        let fields: Vec<u32> = objects.iter().copied().filter(|&o| obj_mem.u32(o) == Some(FIELD_VTABLE)).collect();
+        let mut out = HashMap::new();
+        if fields.is_empty() {
+            return Ok(out);
+        }
+        let min_growth = dd.read_u32(FIELD_MIN_GROWTH)? as f32;
+        let mem = Gather::read(dd, fields.iter().map(|&p| (p, FIELD_SIZE)))?;
+        let float = |m: &Gather, a: u32| m.u32(a).map(f32::from_bits);
+        let infos = fields.iter().filter_map(|&f| mem.u32(f + FIELD_INFO)).filter(|&i| i != 0);
+        let info_mem = Gather::read(dd, infos.map(|i| (i + FIELD_INFO_FOOD, 4)))?;
+        for f in fields {
+            let (Some(food), Some(growth), Some(sink), Some(info)) = (
+                float(&mem, f + FIELD_FOOD),
+                float(&mem, f + FIELD_GROWTH),
+                float(&mem, f + FIELD_SINK),
+                mem.u32(f + FIELD_INFO),
+            ) else {
+                continue;
+            };
+            let Some(full) = float(&info_mem, info + FIELD_INFO_FOOD) else { continue };
+            let shown = food >= full * 0.25 && growth >= min_growth;
+            out.insert(f, shown.then(|| sink.clamp(FIELD_MAX_SINK, 0.0)));
         }
         Ok(out)
     }

@@ -21,6 +21,8 @@ extern "C"
 		uint32 ObjectType;
 		/** Bit 0: draped over the terrain. */
 		uint32 Flags;
+		/** Lower the object by this (negative) fraction of its mesh's height. */
+		float Sink;
 		float AxisX[3];
 		float AxisY[3];
 		float AxisZ[3];

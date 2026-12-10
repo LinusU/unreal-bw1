@@ -300,7 +300,14 @@ void ABW1World::ApplyEntities(TConstArrayView<FBW1EntityRaw> Entities)
 			FPlane(E.AxisY[0], E.AxisY[1], E.AxisY[2], 0.0),
 			FPlane(E.AxisZ[0], E.AxisZ[1], E.AxisZ[2], 0.0),
 			FPlane(E.Origin[0], E.Origin[1], E.Origin[2], 1.0));
-		ByMesh.FindOrAdd(E.Mesh >= 0 && (E.Flags & 1) ? E.Mesh | MorphKey : E.Mesh).Add(FTransform(M));
+		FTransform Transform(M);
+		// A growing crop: part of its height is still under ground.
+		if (E.Sink < 0.f && Meshes.IsValidIndex(E.Mesh) && Meshes[E.Mesh])
+		{
+			const double Height = Meshes[E.Mesh]->GetBoundingBox().Max.Z * Transform.GetScale3D().Z;
+			Transform.AddToTranslation(FVector(0.0, 0.0, E.Sink * Height));
+		}
+		ByMesh.FindOrAdd(E.Mesh >= 0 && (E.Flags & 1) ? E.Mesh | MorphKey : E.Mesh).Add(Transform);
 	}
 	for (auto& [MeshIndex, Component] : MeshComponents)
 	{
@@ -623,9 +630,9 @@ void ABW1World::SaveCompare(int32 Width, int32 Height, const TArray<FColor>& Ren
 	{
 		const FBW1EntityRaw& E = CompareEntities[i];
 		const UStaticMesh* Mesh = Meshes.IsValidIndex(E.Mesh) ? Meshes[E.Mesh].Get() : nullptr;
-		Info += FString::Printf(TEXT("%s\n    { \"mesh\": %d, \"asset\": \"%s\", \"type\": %u, \"id\": %u, \"flags\": %u, \"origin\": [%.1f, %.1f, %.1f], ")
+		Info += FString::Printf(TEXT("%s\n    { \"mesh\": %d, \"asset\": \"%s\", \"type\": %u, \"id\": %u, \"flags\": %u, \"sink\": %.3f, \"origin\": [%.1f, %.1f, %.1f], ")
 			TEXT("\"axes\": [%.5f, %.5f, %.5f, %.5f, %.5f, %.5f, %.5f, %.5f, %.5f] }"),
-			i ? TEXT(",") : TEXT(""), E.Mesh, Mesh ? *Mesh->GetName() : TEXT(""), E.ObjectType, E.Id, E.Flags,
+			i ? TEXT(",") : TEXT(""), E.Mesh, Mesh ? *Mesh->GetName() : TEXT(""), E.ObjectType, E.Id, E.Flags, E.Sink,
 			E.Origin[0], E.Origin[1], E.Origin[2], E.AxisX[0], E.AxisX[1], E.AxisX[2], E.AxisY[0], E.AxisY[1], E.AxisY[2],
 			E.AxisZ[0], E.AxisZ[1], E.AxisZ[2]);
 	}
@@ -693,6 +700,7 @@ bool ABW1World::LoadReplay(const FString& Dir)
 		FBW1EntityRaw E = {};
 		E.Mesh = int32(J->GetNumberField(TEXT("mesh")));
 		J->TryGetNumberField(TEXT("flags"), E.Flags);
+		J->TryGetNumberField(TEXT("sink"), E.Sink);
 		Numbers(J, TEXT("origin"), E.Origin, 3);
 		// Older comparisons recorded no orientation.
 		float Axes[9] = { 1, 0, 0, 0, 1, 0, 0, 0, 1 };
