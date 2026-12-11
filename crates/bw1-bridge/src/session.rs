@@ -173,6 +173,9 @@ impl Session {
         snap.link = self.hooked.then_some(self.link);
         snap.mists = Reader::mists(&mut self.dd)?;
         snap.hand = self.reader.hand(&mut self.dd)?;
+        if snap.hand.is_some() {
+            snap.hand_place = crate::hand::place(&mut self.dd, &snap.camera, self.screen)?;
+        }
         let at = crate::hand::position(&mut self.dd)?;
         snap.hud = crate::hud::read(&mut self.dd, at)?;
         Ok(snap)

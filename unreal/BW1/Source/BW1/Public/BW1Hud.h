@@ -17,6 +17,8 @@ public:
 	void Load(const FString& GameRoot, TArray<TObjectPtr<UTexture2D>>& Keep);
 	void Set(const FBW1HudRaw& InState) { State = InState; }
 	void Clear() { FMemory::Memzero(State); }
+	/** Draw the prompts by the hand this far (in the game's pixels) from where the game had them. */
+	void SetHandShift(const FVector2D& Shift) { HandShift = Shift; }
 	/** Where a point of the world is on the canvas, if in front of the camera. */
 	using FProject = TFunctionRef<bool(const FVector& World, FVector2D& OnCanvas)>;
 	/** How high the ground is at a point of the map. */
@@ -26,6 +28,7 @@ public:
 
 private:
 	FBW1HudRaw State = {};
+	FVector2D HandShift = FVector2D::ZeroVector;
 	/** 4x4 pictures of the mouse, 64x64 each. */
 	UTexture2D* Mouse = nullptr;
 	/** Holds the yellow arrows, among other things. */

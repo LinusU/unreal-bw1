@@ -3,10 +3,27 @@
 #include "DynamicMesh/DynamicMesh3.h"
 #include "DynamicMesh/DynamicMeshAttributeSet.h"
 
-void FBW1PosedMesh::Apply(USceneComponent* Parent, int32 InMesh, uint32 InTopology, TConstArrayView<FBW1HandVertexRaw> Vertices,
-	TConstArrayView<uint32> Indices, TFunctionRef<UMaterialInterface*()> Material)
+void FBW1PosedMesh::Apply(USceneComponent* Parent, int32 InMesh, uint32 InTopology, TConstArrayView<FBW1HandVertexRaw> InVertices,
+	TConstArrayView<uint32> Indices, TFunctionRef<UMaterialInterface*()> Material, const FTransform* Anchor)
 {
 	using namespace UE::Geometry;
+	TConstArrayView<FBW1HandVertexRaw> Vertices = InVertices;
+	TArray<FBW1HandVertexRaw> About;
+	if (Anchor)
+	{
+		About = InVertices;
+		for (FBW1HandVertexRaw& V : About)
+		{
+			const FVector At = Anchor->InverseTransformPosition(FVector(V.Position[0], V.Position[1], V.Position[2]));
+			const FVector Normal = Anchor->InverseTransformVectorNoScale(FVector(V.Normal[0], V.Normal[1], V.Normal[2]));
+			for (int32 K = 0; K < 3; ++K)
+			{
+				V.Position[K] = float(At[K]);
+				V.Normal[K] = float(Normal[K]);
+			}
+		}
+		Vertices = About;
+	}
 	if (Vertices.IsEmpty() || Indices.Num() < 3)
 	{
 		if (Component)
@@ -18,6 +35,7 @@ void FBW1PosedMesh::Apply(USceneComponent* Parent, int32 InMesh, uint32 InTopolo
 		Shown.Reset();
 		return;
 	}
+	const bool bNew = !Component;
 	if (!Component)
 	{
 		Component = NewObject<UDynamicMeshComponent>(Parent->GetOwner());
@@ -28,8 +46,19 @@ void FBW1PosedMesh::Apply(USceneComponent* Parent, int32 InMesh, uint32 InTopolo
 		Component->RegisterComponent();
 	}
 	// Moving on from where it is shown, unless it was not there to move from.
-	const bool bMoves = InMesh == Mesh && InTopology == Topology && Shown.Num() == Vertices.Num() && Component->IsVisible();
-	if (!bMoves)
+	// Nor does it move between the world and an anchor: it is then drawn anew.
+	const bool bRebuild = bNew || InMesh != Mesh || InTopology != Topology || Shown.Num() != Vertices.Num();
+	const bool bMoves = !bRebuild && Component->IsVisible() && bAnchored == (Anchor != nullptr);
+	bAnchored = Anchor != nullptr;
+	if (!bAnchored)
+	{
+		Component->SetRelativeTransform(FTransform::Identity);
+	}
+	if (!bMoves && !bRebuild)
+	{
+		Shown = Vertices;
+	}
+	if (bRebuild)
 	{
 		// The game's triangles share their corners. Where more than two of them meet
 		// at an edge, which a dynamic mesh cannot hold, a triangle gets corners of
@@ -141,6 +170,26 @@ void FBW1PosedMesh::Pose(float Alpha)
 void FBW1PosedMesh::Settle()
 {
 	From = To;
+}
+
+void FBW1PosedMesh::SetPlace(const FTransform& Place)
+{
+	if (Component && bAnchored)
+	{
+		Component->SetRelativeTransform(Place);
+	}
+}
+
+FVector FBW1PosedMesh::GetShownCentre() const
+{
+	const TArray<FBW1HandVertexRaw>& Vertices = Shown.Num() == To.Num() ? Shown : To;
+	FVector Sum = FVector::ZeroVector;
+	for (const FBW1HandVertexRaw& V : Vertices)
+	{
+		Sum += FVector(V.Position[0], V.Position[1], V.Position[2]);
+	}
+	const FVector Centre = Vertices.IsEmpty() ? Sum : Sum / Vertices.Num();
+	return Component ? Component->GetRelativeTransform().TransformPosition(Centre) : Centre;
 }
 
 void FBW1PosedMesh::Destroy()

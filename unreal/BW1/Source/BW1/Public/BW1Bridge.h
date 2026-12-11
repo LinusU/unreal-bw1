@@ -191,6 +191,19 @@ extern "C"
 		/** Set once the game's camera can be driven (see FBW1Bridge::CameraDrive). */
 		uint32 Linked;
 		FBW1CameraLinkRaw Link;
+		/**
+		 * Set when the game put the hand under its mouse: HandAt is then the point of
+		 * the hand that is on the mouse's line of sight from Camera, HandMouse where
+		 * that mouse was (0 to 1 across and down the game's picture), and HandState
+		 * the state the hand is in (1: free). HandHeld is the entity drawn in it, or 0.
+		 */
+		uint32 HandPlaced;
+		uint32 HandState;
+		float HandAt[3];
+		uint32 HandHeld;
+		float HandMouse[2];
+		/** How far straight up from that line of sight the hand is: one that holds something is held up. */
+		float HandLift;
 	};
 }
 

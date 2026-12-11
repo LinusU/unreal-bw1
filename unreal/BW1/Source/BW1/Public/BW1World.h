@@ -212,6 +212,16 @@ private:
 	void ApplyHand(int32 Mesh, uint32 Topology, TConstArrayView<FBW1HandVertexRaw> Vertices, TConstArrayView<uint32> Indices);
 	/** Show the hand Alpha of the way from where it was to where the game has it now. */
 	void PoseHand(float Alpha);
+	/**
+	 * -BW1NativeCamera: the point of the hand that the game put on its mouse's line
+	 * of sight in Status' frame, turned and sized as the hand was there, if the game
+	 * put the hand under its mouse at all (see FHandPlace).
+	 */
+	TOptional<FTransform> HandAnchor() const;
+	/** How large the game draws its hand this far (cm) from the camera (CHand::SetDistanceFromView). */
+	static double HandScale(double Distance);
+	/** Put the hand, and what it holds, under the cursor in the picture as it is shown now. */
+	void PlaceHand(float Alpha);
 	/** Take the animated objects as the game posed them in a new frame, and drop the rest. */
 	void ApplyPosed(TConstArrayView<FBW1PosedRaw> Objects);
 	/** Show the animated objects Alpha of the way to their pose in the game's last frame. */
@@ -304,11 +314,54 @@ private:
 	bool bDrivingCamera = false;
 	/** The game shows, by the hand, that the left button takes hold of the land there. */
 	bool bLandUnderHand = false;
+	/**
+	 * The game puts its hand on the line of sight through its mouse, with the mouse
+	 * and the camera of the same frame, at a distance that it eases, turned to
+	 * point along that line and sized by that distance. We do the same in every
+	 * frame we draw, with the cursor and the camera as they are shown then, so the
+	 * hand is under the cursor at once. Its distance, its tilt and its fingers
+	 * are the game's: the hand is drawn as the game posed it about its point on
+	 * that line. The game puts its own hand where ours was as soon as it has the
+	 * same mouse and camera, which is where a click finds it.
+	 */
+	struct FHandPlace
+	{
+		/** The hand's point in the game's last frame, if the game put it under its mouse. */
+		TOptional<FTransform> Anchor;
+		/**
+		 * How far from the camera along the mouse's line of sight it was (cm), as shown
+		 * when that frame came and in it, and how far straight up from there: a hand
+		 * that holds something is held up.
+		 */
+		double DistanceFrom = 0.0;
+		double DistanceTo = 0.0;
+		double Lift = 0.0;
+		/** The mouse it was under then, as the cursor is given (see GameCursor). */
+		FVector2D Mouse = FVector2D::ZeroVector;
+		/** The state of the game's hand (1: free). */
+		uint32 State = 0;
+		/** Where that point is shown now, how far from the camera, and the cursor it is under. */
+		FTransform Shown = FTransform::Identity;
+		double Distance = 0.0;
+		FVector2D Cursor = FVector2D(0.5, 0.5);
+		/** The entity the hand holds (0: none), and where it is about the hand's point if it is not animated. */
+		uint32 Held = 0;
+		TOptional<FTransform> HeldAbout;
+	};
+	FHandPlace HandPlace;
 
 	bool bCameraBench = false;
 	/** When the bench began, its step, the cursor it holds, and what it has seen. */
 	double BenchStart = 0.0;
 	int32 BenchStep = 0;
+	bool bBenchHand = false;
+	/** How many of its pictures of the hand the bench has asked for. */
+	int32 BenchPictures = 0;
+	/** The hand's point as the bench saw it shown, between which of the game's frames, and of which. */
+	FVector BenchHandFrom = FVector::ZeroVector;
+	FVector BenchHandTo = FVector::ZeroVector;
+	FVector BenchHandShown = FVector::ZeroVector;
+	uint64 BenchHandFrame = 0;
 	TOptional<FVector2D> BenchCursor;
 	TArray<FString> BenchRows;
 	FString BenchEvent;

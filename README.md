@@ -263,7 +263,8 @@ matrix per bone, which `CHand` animates every frame. Each vertex follows one bon
   game's texture on it. Light goes a little way into it, so it is not lit like the
   game's objects, whose material lets light all the way through, as leaves do. The
   hand moves from one game frame to the next over the same time as the camera, so
-  it keeps up with the view between the game's 20 frames a second.
+  it keeps up with the view between the game's 20 frames a second. With
+  `-BW1NativeCamera` it is put under the cursor here instead (see The camera).
 - A comparison records the posed hand in `info.json`, and a replay draws it.
 
 `M_Hand` is made by the `BW1Import` commandlet, so a project imported before this
@@ -301,6 +302,20 @@ draw, and the game is told where it is:
   that is, so we go by where the game brings the camera back to after a zoom out.
 - A mouse button ends the input the game gets for a frame, so that a click is
   judged with the camera and cursor it was made with.
+- The hand is put under the cursor here too, every frame we draw, the way the game
+  puts its own. The game puts the hand on the line of sight through its mouse in
+  the same frame (`HandStateNormal::Update` and the like), and only eases how far
+  along that line it is: over the land it hovers 3.2 m short of it at its usual
+  size, going nearer at once and further slowly. It stands upright, turned the way
+  that line goes over the ground, and is as large as its distance asks
+  (`CHand::SetDistanceFromView`). A hand that holds something is held straight up
+  from the line, by the same much wherever it is. So when the game's hand is under
+  its mouse, the bridge says where on that line it is (`hand::place`), and Unreal
+  keeps the hand as the game posed it but puts it on the line through the cursor
+  as it is now, in the camera as it is shown now, with the game's distance. What
+  it holds goes with it, and so do the words the game writes by it. A hand that is
+  somewhere for another reason (an animation, a script) is drawn where the game
+  has it. This does not depend on whose camera it is.
 - The game lists the objects in its own view, which is a frame or two behind ours.
   With the camera here the bridge takes the objects of every square of the map
   within the game's draw distance that is in or near the view, or close by in any
@@ -311,9 +326,10 @@ Tab, Cmd+P, `-BW1Restore`, `-BW1Capture` and `-BW1Replay` work as without it; a
 comparison is taken with the game's own camera.
 
 `-BW1CameraBench` runs the same wheel, drags and keys either way and writes each
-frame's camera to `local/camera-bench/<game|native>.csv`. From a checkpoint high
-over the sea, at 60 frames a second, milliseconds from the input to the first
-move and to half of the move:
+frame's camera, and where the hand is in the picture, to
+`local/camera-bench/<game|native>.csv`. From a checkpoint high over the sea, at 60
+frames a second, milliseconds from the input to the first move and to half of the
+move (the hand's rows are from a checkpoint in a village):
 
 | | the game's camera | ours |
 |---|---|---|
@@ -322,6 +338,8 @@ move and to half of the move:
 | drag the land | 133, 467 | 0, 267 |
 | turn with a key | 150, 500 | 0, 267 |
 | the land under the cursor in a drag | 16 m off, 26 m at worst | 0 m |
+| the hand off a moving cursor, or one the camera moves under | 6 px, 100 px at worst | 0 px |
+| the hand at rest, against the game's own | | 0.02 px, and 1 cm anywhere on it |
 
 ## Tools
 

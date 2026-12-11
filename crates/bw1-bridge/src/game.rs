@@ -284,6 +284,8 @@ pub struct Snapshot {
     pub mists: Vec<Mist>,
     /// The player's hand, when the game draws it.
     pub hand: Option<crate::skin::Posed>,
+    /// Where the game put that hand, when it put it under the mouse.
+    pub hand_place: Option<crate::hand::Place>,
     /// Animated objects in their pose this frame, by entity id.
     pub posed: Vec<crate::skin::Posed>,
     /// What the game shows on top of the picture.

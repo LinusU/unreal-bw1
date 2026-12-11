@@ -262,8 +262,8 @@ void FBW1Hud::Draw(UCanvas* Canvas, const FBox2D& Rect, double Seconds, FProject
 		if (P.Flags & AtHand)
 		{
 			// Beside the hand, on whichever side has room.
-			const double X = FMath::Clamp<double>(P.X, 0.0, GameWidth - Icon);
-			const double Y = FMath::Clamp<double>(P.Y, 0.0, GameHeight - Icon);
+			const double X = FMath::Clamp<double>(P.X + HandShift.X, 0.0, GameWidth - Icon);
+			const double Y = FMath::Clamp<double>(P.Y + HandShift.Y, 0.0, GameHeight - Icon);
 			if (P.Left)
 			{
 				IconAt = FVector2D(X - 13.0 - (bArrows ? 12.0 : 0.0), Y);

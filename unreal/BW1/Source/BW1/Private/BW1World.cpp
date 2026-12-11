@@ -244,9 +244,11 @@ void ABW1World::Tick(float DeltaSeconds)
 			// Another land may come next, with its temples and mists elsewhere.
 			ClearEffects();
 			ApplyMists({});
+			HandPlace = FHandPlace();
 			ApplyHand(INDEX_NONE, 0, {}, {});
 			ApplyPosed({});
 			Hud.Clear();
+			Hud.SetHandShift(FVector2D::ZeroVector);
 			NativeCamera.Reset();
 			if (bDrivingCamera)
 			{
@@ -279,6 +281,16 @@ void ABW1World::Tick(float DeltaSeconds)
 			NextCamera = Status.Camera;
 			CameraBlendStart = Now;
 			LastFrame = Status.Frame;
+			// The hand goes on from where it is shown, if it was under the cursor.
+			const bool bWasPlaced = HandPlace.Anchor.IsSet();
+			HandPlace.Anchor = bNativeCamera && Compare == ECompare::Idle ? HandAnchor() : TOptional<FTransform>();
+			HandPlace.DistanceTo = (FVector(Status.HandAt[0], Status.HandAt[1], Status.HandAt[2] - Status.HandLift) - FVector(Status.Camera.Eye[0], Status.Camera.Eye[1], Status.Camera.Eye[2])).Size();
+			HandPlace.DistanceFrom = bWasPlaced ? HandPlace.Distance : HandPlace.DistanceTo;
+			HandPlace.Lift = Status.HandLift;
+			HandPlace.Mouse = FVector2D(Status.HandMouse[0], Status.HandMouse[1]);
+			HandPlace.State = Status.HandState;
+			HandPlace.Held = HandPlace.Anchor ? Status.HandHeld : 0;
+			HandPlace.HeldAbout.Reset();
 			ApplyEntities(Entities);
 			ApplyMists(Patches);
 			ApplyHand(Status.HandMesh, Status.HandTopology, HandVertices, HandIndices);
@@ -310,6 +322,7 @@ void ABW1World::Tick(float DeltaSeconds)
 			CompareHandVertices = HandVertices;
 			CompareHandIndices = HandIndices;
 			// Show the hand where it is in the held frame too.
+			HandPlace.Anchor.Reset();
 			ApplyHand(Status.HandMesh, Status.HandTopology, HandVertices, HandIndices);
 			PoseHand(1.f);
 			Hand.Settle();
@@ -338,6 +351,8 @@ void ABW1World::Tick(float DeltaSeconds)
 			{
 				TickNativeCamera(DeltaSeconds, Alpha);
 			}
+			// Once the camera is as it will be drawn.
+			PlaceHand(Alpha);
 		}
 		// Bridge may have just been reset above.
 		if (Bridge && bShowOriginal)
@@ -633,6 +648,7 @@ void ABW1World::ApplyMists(TConstArrayView<FBW1MistRaw> Patches)
 
 void ABW1World::ApplyHand(int32 Mesh, uint32 Topology, TConstArrayView<FBW1HandVertexRaw> Vertices, TConstArrayView<uint32> Indices)
 {
+	const FTransform* Anchor = HandPlace.Anchor ? &*HandPlace.Anchor : nullptr;
 	Hand.Apply(RootComponent, Mesh, Topology, Vertices, Indices, [this, Mesh]() -> UMaterialInterface*
 	{
 		// The hand's own material (made by the BW1Import commandlet), with its mesh's texture.
@@ -649,12 +665,89 @@ void ABW1World::ApplyHand(int32 Mesh, uint32 Topology, TConstArrayView<FBW1HandV
 		}
 		UE_CLOG(!Skin, LogBW1, Warning, TEXT("No hand material: run the BW1Import commandlet again"));
 		return Painted;
-	});
+	}, Anchor);
 }
 
 void ABW1World::PoseHand(float Alpha)
 {
 	Hand.Pose(Alpha);
+}
+
+TOptional<FTransform> ABW1World::HandAnchor() const
+{
+	if (!Status.HandPlaced || Status.HandVertexCount == 0)
+	{
+		return {};
+	}
+	const FVector At(Status.HandAt[0], Status.HandAt[1], Status.HandAt[2]);
+	const FVector Sight = At - FVector(Status.Camera.Eye[0], Status.Camera.Eye[1], Status.Camera.Eye[2]);
+	// It points the way the line of sight goes over the ground, upright.
+	return FTransform(FRotator(0.0, FMath::RadiansToDegrees(FMath::Atan2(Sight.Y, Sight.X)), 0.0), At, FVector(HandScale(Sight.Size())));
+}
+
+double ABW1World::HandScale(double Distance)
+{
+	// In the game's metres: nearer than 10 it shrinks, further than 150 it grows,
+	// though less than it would need to stay as large in the picture.
+	constexpr double Nearest = 2.0, Near = 10.0, Far = 150.0, Furthest = 1800.0;
+	const double D = FMath::Clamp(Distance / 100.0, Nearest, Furthest);
+	double Scale = D < Near ? FMath::Pow(D / Near, 0.8) : 1.0;
+	if (D > Far)
+	{
+		Scale *= (1.0 - 0.3 * (D - Far) / (Furthest - Far)) * (D / Far);
+	}
+	return Scale;
+}
+
+void ABW1World::PlaceHand(float Alpha)
+{
+	if (!HandPlace.Anchor || !Hand.IsAnchored())
+	{
+		Hud.SetHandShift(FVector2D::ZeroVector);
+		return;
+	}
+	// Where the mouse was last over the picture: the game's stays there too.
+	if (const TOptional<FVector2D> Cursor = GameCursor())
+	{
+		HandPlace.Cursor = *Cursor;
+	}
+	const FVector Eye = Camera->GetComponentLocation();
+	const FBW1Pose View{ Eye, Eye + Camera->GetForwardVector() * 100.0 };
+	const FVector Sight = FBW1NativeCamera::CursorRay(View, HandPlace.Cursor, Camera->FieldOfView, GameAspect);
+	double Distance = FMath::Lerp(HandPlace.DistanceFrom, HandPlace.DistanceTo, double(Alpha));
+	// The game lets a free hand sink to the land slowly, but lifts it at once to
+	// stay as far above the land as it is large (3.2 m at its usual size).
+	FVector Land;
+	if (HandPlace.State == 1 && TraceLand(Eye, Sight, Land) && Land.Z > SeaLevel + 10.0)
+	{
+		constexpr double Above = 320.0;
+		Distance = FMath::Min(Distance, (Land - Eye).Size() - Above * HandScale(Distance));
+	}
+	Distance = FMath::Max(Distance, 200.0);
+	HandPlace.Distance = Distance;
+	// Looking straight down there is no way over the ground: it stays turned as it was.
+	const double Yaw = FVector2D(Sight.X, Sight.Y).SizeSquared() > 1e-8
+		? FMath::RadiansToDegrees(FMath::Atan2(Sight.Y, Sight.X))
+		: HandPlace.Shown.Rotator().Yaw;
+	// A hand that holds something is held up from there, and is as large as where it is asks.
+	const FVector At = Eye + Sight * Distance + FVector(0.0, 0.0, HandPlace.Lift);
+	HandPlace.Shown = FTransform(FRotator(0.0, Yaw, 0.0), At, FVector(HandScale((At - Eye).Size())));
+	Hand.SetPlace(HandPlace.Shown);
+	// What it holds is held the same way.
+	if (HandPlace.Held != 0)
+	{
+		if (FBW1PosedMesh* Held = Posed.Find(HandPlace.Held))
+		{
+			Held->SetPlace(HandPlace.Shown);
+		}
+		const TObjectPtr<UStaticMeshComponent>* Apart = ApartComponents.Find(HandPlace.Held);
+		if (HandPlace.HeldAbout && Apart && *Apart)
+		{
+			(*Apart)->SetWorldTransform(*HandPlace.HeldAbout * HandPlace.Shown);
+		}
+	}
+	// And what the game says by it goes with it across the picture.
+	Hud.SetHandShift((HandPlace.Cursor - HandPlace.Mouse) * FVector2D(800.0, 600.0));
 }
 
 /** The good and evil advisors' meshes, AllMeshes then the help sprites (see bw1 export-meshes). */
@@ -670,13 +763,15 @@ void ABW1World::ApplyPosed(TConstArrayView<FBW1PosedRaw> Objects)
 		FBW1PosedMesh& Shown = Posed.FindOrAdd(P.Id);
 		// The game draws its advisors over the world: they may stand in the ground.
 		Shown.SetOnTop(Mesh == AdvisorMeshes[0] || Mesh == AdvisorMeshes[1]);
+		// What the hand holds goes where the hand goes (see PlaceHand).
+		const FTransform* Anchor = HandPlace.Anchor && P.Id == HandPlace.Held ? &*HandPlace.Anchor : nullptr;
 		Shown.Apply(RootComponent, Mesh, P.Topology,
 			TConstArrayView<FBW1HandVertexRaw>(P.Vertices, P.VertexCount), TConstArrayView<uint32>(P.Indices, P.IndexCount),
 			[this, Mesh]() -> UMaterialInterface*
 			{
 				const UStaticMesh* Source = Meshes.IsValidIndex(Mesh) ? Meshes[Mesh].Get() : nullptr;
 				return Source ? Source->GetMaterial(0) : nullptr;
-			});
+			}, Anchor);
 	}
 	for (auto It = Posed.CreateIterator(); It; ++It)
 	{
@@ -729,10 +824,16 @@ void ABW1World::ApplyEntities(TConstArrayView<FBW1EntityRaw> Entities)
 		{
 			continue; // drawn posed (ApplyPosed)
 		}
-		if ((E.Cut < 1.f || E.Colour[3] > 0.f) && Meshes.IsValidIndex(E.Mesh) && Meshes[E.Mesh])
+		// What the hand holds is drawn apart too: it goes where the hand goes (see PlaceHand).
+		const bool bHeld = HandPlace.Anchor && E.Id == HandPlace.Held;
+		if ((E.Cut < 1.f || E.Colour[3] > 0.f || bHeld) && Meshes.IsValidIndex(E.Mesh) && Meshes[E.Mesh])
 		{
 			Apart.Add(E.Id);
 			ApplyApart(E.Id, E.Mesh, Transform, E.Cut, FLinearColor(E.Colour[0], E.Colour[1], E.Colour[2], E.Colour[3]));
+			if (bHeld)
+			{
+				HandPlace.HeldAbout = Transform.GetRelativeTransform(*HandPlace.Anchor);
+			}
 			continue;
 		}
 		ByMesh.FindOrAdd(E.Mesh >= 0 && (E.Flags & 1) ? E.Mesh | MorphKey : E.Mesh).Add(Transform);
@@ -972,9 +1073,10 @@ void ABW1World::TickCameraBench(bool bRecord)
 		{ 19.2, TEXT(""), EKeys::MouseScrollDown, true },
 		{ 19.3, TEXT(""), EKeys::MouseScrollDown, true },
 	};
-	// With each button down the cursor goes an eighth of the picture to the right
-	// in half a second, and back later.
-	const double Sweeps[][2] = { { 5.05, 6.5 }, { 8.05, 9.5 } };
+	// With each button down, and once with none, the cursor goes an eighth of the
+	// picture to the right in half a second, and back later.
+	// Once more while the game moves the camera.
+	const double Sweeps[][2] = { { 5.05, 6.5 }, { 8.05, 9.5 }, { 13.0, 14.5 }, { 15.2, 16.4 } };
 	constexpr double End = 26.0;
 	if (!bRecord)
 	{
@@ -988,6 +1090,22 @@ void ABW1World::TickCameraBench(bool bRecord)
 		}
 		BenchCursor = FVector2D(0.5 + 0.125 * Across, 0.55);
 		BenchEvent.Reset();
+		if (T >= 13.0 && !bBenchHand)
+		{
+			bBenchHand = true;
+			BenchEvent = TEXT("hand");
+		}
+		// The hand as it is drawn while the cursor moves, and once it is still.
+		const TPair<double, const TCHAR*> Pictures[] = { { 13.3, TEXT("hand-moving") }, { 14.4, TEXT("hand-still") } };
+		for (int32 i = 0; i < UE_ARRAY_COUNT(Pictures); ++i)
+		{
+			if (T >= Pictures[i].Key && BenchPictures == i)
+			{
+				++BenchPictures;
+				const FString Name = FString::Printf(TEXT("%s-%s.png"), Pictures[i].Value, bNativeCamera ? TEXT("native") : TEXT("game"));
+				FScreenshotRequest::RequestScreenshot(ResolveProjectPath(TEXT("../../local/camera-bench")) / Name, /*bShowUI=*/false, /*bAddFilenameSuffix=*/false);
+			}
+		}
 		while (BenchStep < UE_ARRAY_COUNT(Steps) && T >= Steps[BenchStep].At)
 		{
 			const FStep& Step = Steps[BenchStep++];
@@ -1001,14 +1119,59 @@ void ABW1World::TickCameraBench(bool bRecord)
 	FVector Under = FVector::ZeroVector;
 	const FBW1Pose Pose{ Eye, Eye + Looks.Vector() * 100.0 };
 	TraceLand(Eye, FBW1NativeCamera::CursorRay(Pose, *BenchCursor, Camera->FieldOfView, GameAspect), Under);
-	BenchRows.Add(FString::Printf(TEXT("%.4f,%s,%.5f,%.5f,%.2f,%.2f,%.2f,%.4f,%.4f,%d,%llu,%.2f,%.2f,%.2f"), T, *BenchEvent, BenchCursor->X, BenchCursor->Y,
+	// Where the hand's point (see FHandPlace) is in the picture, as the cursor is:
+	// as it is shown, and as the game had it in its last frame.
+	const FRotationMatrix View(Looks);
+	const double Half = FMath::Tan(FMath::DegreesToRadians(Camera->FieldOfView * 0.5));
+	const auto InPicture = [&](const FVector& World)
+	{
+		const FVector To = World - Eye;
+		const double Ahead = To.Dot(View.GetUnitAxis(EAxis::X));
+		return Ahead > 1.0
+			? FVector2D(0.5 + 0.5 * To.Dot(View.GetUnitAxis(EAxis::Y)) / Ahead / Half, 0.5 - 0.5 * To.Dot(View.GetUnitAxis(EAxis::Z)) / Ahead / Half * GameAspect)
+			: FVector2D(-1.0, -1.0);
+	};
+	FVector2D HandAt(-1.0, -1.0), GameHandAt(-1.0, -1.0);
+	double HandFar = 0.0, GameHandFar = 0.0, HandApart = 0.0;
+	if (Hand.IsShown() && Status.HandPlaced)
+	{
+		// The point of it that is under the mouse: the hand, less how far it is held up.
+		const FVector GamePoint(Status.HandAt[0], Status.HandAt[1], Status.HandAt[2] - Status.HandLift);
+		if (Status.Frame != BenchHandFrame)
+		{
+			BenchHandFrom = BenchHandFrame != 0 ? BenchHandShown : GamePoint;
+			BenchHandTo = GamePoint;
+			BenchHandFrame = Status.Frame;
+		}
+		// Without our own placing, the hand is on its way from one frame's place to the next's.
+		const float Alpha = FMath::Clamp(float((Now - CameraBlendStart) / CameraBlendDuration), 0.f, 1.f);
+		BenchHandShown = HandPlace.Anchor && Hand.IsAnchored() ? HandPlace.Shown.GetLocation() - FVector(0.0, 0.0, HandPlace.Lift) : FMath::Lerp(BenchHandFrom, BenchHandTo, double(Alpha));
+		HandAt = InPicture(BenchHandShown);
+		GameHandAt = InPicture(GamePoint);
+		HandFar = (BenchHandShown - Eye).Size();
+		GameHandFar = (GamePoint - FVector(Status.Camera.Eye[0], Status.Camera.Eye[1], Status.Camera.Eye[2])).Size();
+		// How far the hand as we place it is from the game's own, anywhere within a metre of its point.
+		if (HandPlace.Anchor && Hand.IsAnchored())
+		{
+			for (const FVector& Of : { FVector(100, 0, 0), FVector(-100, 0, 0), FVector(0, 100, 0), FVector(0, -100, 0), FVector(0, 0, 100), FVector(0, 0, -100) })
+			{
+				const FVector Theirs = HandPlace.Anchor->GetLocation() + Of;
+				HandApart = FMath::Max(HandApart, FVector::Dist(HandPlace.Shown.TransformPosition(HandPlace.Anchor->InverseTransformPosition(Theirs)), Theirs));
+			}
+		}
+	}
+	else
+	{
+		BenchHandFrame = 0;
+	}
+	BenchRows.Add(FString::Printf(TEXT("%.4f,%s,%.5f,%.5f,%.2f,%.2f,%.2f,%.4f,%.4f,%d,%llu,%.2f,%.2f,%.2f,%.5f,%.5f,%.5f,%.5f,%.1f,%.1f,%u,%.2f"), T, *BenchEvent, BenchCursor->X, BenchCursor->Y,
 		Eye.X, Eye.Y, Eye.Z, Looks.Yaw, Looks.Pitch, int32(NativeCamera.GetAuthority() == FBW1NativeCamera::EAuthority::Native), Status.Frame,
-		Under.X, Under.Y, Under.Z));
+		Under.X, Under.Y, Under.Z, HandAt.X, HandAt.Y, GameHandAt.X, GameHandAt.Y, HandFar, GameHandFar, Status.HandState, HandApart));
 	if (T > End)
 	{
 		bCameraBench = false;
 		const FString Path = ResolveProjectPath(TEXT("../../local/camera-bench")) / (bNativeCamera ? TEXT("native.csv") : TEXT("game.csv"));
-		BenchRows.Insert(TEXT("t,event,u,v,eye_x,eye_y,eye_z,yaw,pitch,native,game_frame,under_x,under_y,under_z"), 0);
+		BenchRows.Insert(TEXT("t,event,u,v,eye_x,eye_y,eye_z,yaw,pitch,native,game_frame,under_x,under_y,under_z,hand_u,hand_v,game_hand_u,game_hand_v,hand_far,game_hand_far,hand_state,hand_apart"), 0);
 		FFileHelper::SaveStringArrayToFile(BenchRows, *Path);
 		UE_LOG(LogBW1, Display, TEXT("Saved the camera bench to %s"), *Path);
 		UKismetSystemLibrary::QuitGame(this, nullptr, EQuitPreference::Quit, false);

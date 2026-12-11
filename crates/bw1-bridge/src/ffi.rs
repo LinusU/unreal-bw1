@@ -116,6 +116,19 @@ pub struct Bw1Status {
     /// Set once the game's camera can be driven (see [`bw1_camera_drive`]).
     pub linked: u32,
     pub link: Bw1CameraLink,
+    /// Set when the game put the hand under its mouse (see [`crate::hand::Place`]):
+    /// then `hand_at` is the point of the hand that is on the mouse's line of sight
+    /// from the camera, `hand_mouse` where that mouse was (0 to 1 across and down the
+    /// game's picture), and `hand_state` the state the hand is in. `hand_held` is
+    /// the entity drawn in it, or 0.
+    pub hand_placed: u32,
+    pub hand_state: u32,
+    pub hand_at: [f32; 3],
+    pub hand_held: u32,
+    pub hand_mouse: [f32; 2],
+    /// How far straight up from that line of sight the hand is (Unreal
+    /// centimetres): a hand that holds something is held up.
+    pub hand_lift: f32,
 }
 
 /// What the game's camera did in its last frame, once it can be driven (see
@@ -409,6 +422,14 @@ pub unsafe extern "C" fn bw1_poll(h: *mut Handle, out: *mut Bw1Status) -> i32 {
     out.hand_vertex_count = h.hand_vertices.len() as u32;
     out.hand_index_count = h.hand_indices.len() as u32;
     out.hand_topology = snap.hand.as_ref().map_or(0, |hand| hand.mesh_ptr);
+    out.hand_placed = snap.hand_place.is_some() as u32;
+    if let Some(p) = &snap.hand_place {
+        out.hand_state = p.state;
+        out.hand_at = ue(p.at, 100.0);
+        out.hand_held = p.held.unwrap_or(0);
+        out.hand_mouse = p.mouse;
+        out.hand_lift = p.lift * 100.0;
+    }
     1
 }
 
