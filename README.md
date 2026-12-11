@@ -12,7 +12,7 @@ The ground materials in `assets/terrain` are generated, not the game's.
 ## Layout
 
 - `crates/bw1-formats`: parsers for `.lnd` (land), LiOnHeAd packs (`.g3d`) and L3D meshes.
-- `crates/bw1-tool`: the `bw1` CLI that exports land and meshes, and `probe` for checking memory reads against a screenshot.
+- `crates/bw1-tool`: the `bw1` CLI that exports land and meshes, readies textures for an upscaler, and `probe` for checking memory reads against a screenshot.
 - `crates/bw1-bridge`: runs Drydock on a background thread, reads game state, and exposes a C ABI (`libbw1_bridge.dylib`) that Unreal loads.
 - `unreal/BW1`: the UE 5.9 project. `BW1` (runtime) mirrors the game; `BW1Editor` has the `BW1Import` commandlet that builds the map.
 - `assets/terrain`: the ground materials the island is drawn with. See [Terrain](#terrain).
@@ -136,10 +136,32 @@ changes how they are lit.
   let light through, the underside of a crown is in its own shade, and each tree
   has its own green.
 
+The game's tree textures are 256² for a whole atlas of trees. The import uses a
+texture in `local/export/meshes/hd/` in place of the one of the same name next to
+it, at whatever size it is, so an upscaler can sharpen them:
+
+```bash
+cargo run --release -p bw1-tool -- textures-out local/export/meshes local/upscale/in T_
+```
+
+writes the textures that the meshes named `T_…` are cut out of, on a backdrop of
+sky blue: an upscaler knows nothing of alpha, but it has seen trees against the
+sky. Upscale each file to the same name in another directory. Ours went eight
+times up with SeedVR2 on fal.ai (`fal-ai/seedvr/upscale/image`), under half a
+cent each. Then
+
+```bash
+cargo run --release -p bw1-tool -- textures-back local/upscale/out local/export/meshes
+```
+
+cuts the backdrop away again, leaving a gap wherever the upscaler drew one between
+two twigs, and writes the result to `hd`. Like everything else that comes from the
+game's files, these stay out of the repository.
+
 `BW1Import -Meshes=T_` imports only the meshes whose names start with `T_`, the
 trees, and keeps the rest of an earlier import: enough after changing how trees
-are built. A project imported before the trees had their own material needs that
-once, and the Unreal module built.
+are built or after upscaling their textures. A project imported before the trees
+had their own material needs that once, and the Unreal module built.
 
 ## Time of day
 

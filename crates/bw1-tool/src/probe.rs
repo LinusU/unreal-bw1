@@ -178,7 +178,7 @@ fn dot(img: &mut [u8], w: u32, h: u32, x: f32, y: f32, r: i32, c: [u8; 3]) {
     }
 }
 
-fn read_png(p: &Path) -> Result<(Vec<u8>, u32, u32)> {
+pub(crate) fn read_png(p: &Path) -> Result<(Vec<u8>, u32, u32)> {
     let mut dec = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(p)?));
     dec.set_transformations(png::Transformations::EXPAND | png::Transformations::ALPHA);
     let mut r = dec.read_info().context("png")?;

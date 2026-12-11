@@ -137,8 +137,11 @@ namespace BW1Import
 		return true;
 	}
 
-	/** Import an image as a texture asset. */
-	UTexture2D* ImportTexture(const FString& File, const FString& PackagePath, const FString& Name, bool bSRGB)
+	/**
+	 * Import an image as a texture asset. One that things are cut out of by its
+	 * alpha keeps as much of them in its smaller mips, or leaves thin out with distance.
+	 */
+	UTexture2D* ImportTexture(const FString& File, const FString& PackagePath, const FString& Name, bool bSRGB, float CutOutAt = 0.f)
 	{
 		TArray<uint8> Bgra;
 		int32 Width = 0, Height = 0;
@@ -151,6 +154,11 @@ namespace BW1Import
 		Tex->SRGB = bSRGB;
 		Tex->CompressionSettings = TC_Default;
 		Tex->LODGroup = TEXTUREGROUP_World;
+		if (CutOutAt > 0.f)
+		{
+			Tex->bDoScaleMipsForAlphaCoverage = true;
+			Tex->AlphaCoverageThresholds = FVector4(0.0, 0.0, 0.0, CutOutAt);
+		}
 		Tex->PostEditChange();
 		Save(Tex);
 		return Tex;
@@ -2197,6 +2205,8 @@ return float4(Light * Tint, 1 - Through);
 		UMaterial* Masters[4] = {};
 		UMaterial* Tree = nullptr;
 		TMap<FString, TSharedPtr<FPixels>> Pixels;
+		/** The textures that a masked material cuts its shape out of. */
+		TSet<FString> CutOutTextures;
 
 		/** A mesh texture's pixels, to see what a card shows. */
 		const FPixels& MeshPixels(const FString& File)
@@ -2207,10 +2217,17 @@ return float4(Light * Tint, 1 - Through);
 				Found = MakeShared<FPixels>();
 				if (!File.IsEmpty())
 				{
-					LoadImage(ExportDir / TEXT("meshes") / File, Found->Bgra, Found->Width, Found->Height);
+					LoadImage(MeshTextureFile(File), Found->Bgra, Found->Width, Found->Height);
 				}
 			}
 			return *Found;
+		}
+
+		/** Where a mesh texture is read from: a sharper one in `hd` takes the place of the game's. */
+		FString MeshTextureFile(const FString& File) const
+		{
+			const FString Sharper = ExportDir / TEXT("meshes/hd") / File;
+			return FPaths::FileExists(Sharper) ? Sharper : ExportDir / TEXT("meshes") / File;
 		}
 
 		UTexture2D* MeshTexture(const FString& File)
@@ -2219,7 +2236,8 @@ return float4(Light * Tint, 1 - Through);
 			{
 				return *Found;
 			}
-			UTexture2D* T = ImportTexture(ExportDir / TEXT("meshes") / File, FString(Root) / TEXT("Textures"), TEXT("T_") + FPaths::GetBaseFilename(File), true);
+			UTexture2D* T = ImportTexture(MeshTextureFile(File), FString(Root) / TEXT("Textures"), TEXT("T_") + FPaths::GetBaseFilename(File), true,
+				CutOutTextures.Contains(File) ? CutOutAt : 0.f);
 			Textures.Add(File, T);
 			return T;
 		}
@@ -2512,6 +2530,17 @@ int32 UBW1ImportCommandlet::Main(const FString& Params)
 		if (!MeshIndex)
 		{
 			return 1;
+		}
+		for (const TSharedPtr<FJsonValue>& V : MeshIndex->AsArray())
+		{
+			for (const TSharedPtr<FJsonValue>& Material : V->AsObject()->GetArrayField(TEXT("materials")))
+			{
+				FString Texture;
+				if (Material->AsObject()->GetStringField(TEXT("blend")) == TEXT("masked") && Material->AsObject()->TryGetStringField(TEXT("texture"), Texture))
+				{
+					Imp.CutOutTextures.Add(Texture);
+				}
+			}
 		}
 		for (const TSharedPtr<FJsonValue>& V : MeshIndex->AsArray())
 		{

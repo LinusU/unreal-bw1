@@ -5,6 +5,7 @@ use std::path::Path;
 mod land_export;
 mod mesh_export;
 mod probe;
+mod upscale;
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -39,6 +40,16 @@ fn main() -> Result<()> {
             let header = args.get(3).map(Path::new);
             let e = mesh_export::export(Path::new(&args[1]), header, Path::new(&args[2]))?;
             println!("exported {} meshes", e.len());
+            Ok(())
+        }
+        Some("textures-out") => {
+            let n = upscale::out(Path::new(&args[1]), Path::new(&args[2]), &args[3..])?;
+            println!("wrote {n} textures to upscale");
+            Ok(())
+        }
+        Some("textures-back") => {
+            let n = upscale::back(Path::new(&args[1]), Path::new(&args[2]))?;
+            println!("cut out {n} textures");
             Ok(())
         }
         Some("bench") => bench(args.get(1).map(String::as_str).unwrap_or("local/bw1.json"), args.get(2).map_or(Ok(10.0), |s| s.parse())?),
