@@ -25,9 +25,12 @@ public:
 	void Settle();
 	void Destroy();
 	bool IsShown() const;
+	/** Drawn over the world, which never hides it (see ABW1World's camera). */
+	void SetOnTop(bool bOnTop);
 
 private:
 	UDynamicMeshComponent* Component = nullptr;
+	bool bOnTop = false;
 	/** What the triangles are made of now: its mesh index and the game's topology number. */
 	int32 Mesh = INDEX_NONE;
 	uint32 Topology = 0;

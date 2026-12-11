@@ -57,6 +57,10 @@ ABW1World::ABW1World()
 	Camera->bConstrainAspectRatio = true;
 	Camera->SetAspectRatio(4.f / 3.f);
 	Camera->SetFieldOfView(70.0f);
+	// What is drawn over the world (see FBW1PosedMesh::SetOnTop) is pulled this far
+	// towards the eye, so no ground comes in front of it, and looks the same.
+	Camera->SetEnableFirstPersonScale(true);
+	Camera->SetFirstPersonScale(0.05f);
 }
 
 static FString ResolveProjectPath(const FString& Path)
@@ -616,6 +620,9 @@ void ABW1World::PoseHand(float Alpha)
 	Hand.Pose(Alpha);
 }
 
+/** The good and evil advisors' meshes, AllMeshes then the help sprites (see bw1 export-meshes). */
+static constexpr int32 AdvisorMeshes[2] = { 1255, 1254 };
+
 void ABW1World::ApplyPosed(TConstArrayView<FBW1PosedRaw> Objects)
 {
 	TSet<uint32> Seen;
@@ -623,7 +630,10 @@ void ABW1World::ApplyPosed(TConstArrayView<FBW1PosedRaw> Objects)
 	{
 		Seen.Add(P.Id);
 		const int32 Mesh = P.Mesh;
-		Posed.FindOrAdd(P.Id).Apply(RootComponent, Mesh, P.Topology,
+		FBW1PosedMesh& Shown = Posed.FindOrAdd(P.Id);
+		// The game draws its advisors over the world: they may stand in the ground.
+		Shown.SetOnTop(Mesh == AdvisorMeshes[0] || Mesh == AdvisorMeshes[1]);
+		Shown.Apply(RootComponent, Mesh, P.Topology,
 			TConstArrayView<FBW1HandVertexRaw>(P.Vertices, P.VertexCount), TConstArrayView<uint32>(P.Indices, P.IndexCount),
 			[this, Mesh]() -> UMaterialInterface*
 			{

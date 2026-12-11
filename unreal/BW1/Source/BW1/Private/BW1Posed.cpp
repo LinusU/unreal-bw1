@@ -24,6 +24,7 @@ void FBW1PosedMesh::Apply(USceneComponent* Parent, int32 InMesh, uint32 InTopolo
 		Component->SetupAttachment(Parent);
 		Component->SetMobility(EComponentMobility::Movable);
 		Component->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+		Component->SetFirstPersonPrimitiveType(bOnTop ? EFirstPersonPrimitiveType::FirstPerson : EFirstPersonPrimitiveType::None);
 		Component->RegisterComponent();
 	}
 	// Moving on from where it is shown, unless it was not there to move from.
@@ -84,6 +85,15 @@ void FBW1PosedMesh::Apply(USceneComponent* Parent, int32 InMesh, uint32 InTopolo
 	From = Shown;
 	To = Vertices;
 	Component->SetVisibility(true);
+}
+
+void FBW1PosedMesh::SetOnTop(bool bInOnTop)
+{
+	bOnTop = bInOnTop;
+	if (Component)
+	{
+		Component->SetFirstPersonPrimitiveType(bOnTop ? EFirstPersonPrimitiveType::FirstPerson : EFirstPersonPrimitiveType::None);
+	}
 }
 
 void FBW1PosedMesh::Pose(float Alpha)
