@@ -2913,6 +2913,7 @@ int32 UBW1ImportCommandlet::Main(const FString& Params)
 	// The game mirror.
 	ABW1World* Mirror = World->SpawnActor<ABW1World>();
 	Mirror->SetActorLabel(TEXT("BlackAndWhite"));
+	Mirror->SeaLevel = float(SeaLevel);
 	Mirror->MorphMaterials.Reset();
 	for (UMaterial* M : Draped)
 	{

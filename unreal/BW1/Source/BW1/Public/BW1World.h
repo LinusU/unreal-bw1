@@ -94,6 +94,17 @@ public:
 	UPROPERTY(VisibleAnywhere, Category = "Black & White")
 	TObjectPtr<UCameraComponent> Camera;
 
+	/** Height of the sea surface in cm (set by the BW1Import commandlet). */
+	UPROPERTY(EditAnywhere, Category = "Black & White")
+	float SeaLevel = 0.f;
+
+	/**
+	 * How far above the sea the camera stays, in cm. The game's own water sits lower
+	 * than ours, so its camera can skim under our surface, where the sea vanishes.
+	 */
+	UPROPERTY(EditAnywhere, Config, Category = "Black & White")
+	float CameraAboveSea = 120.f;
+
 	/** Forward mouse and keyboard to the game. */
 	UPROPERTY(EditAnywhere, Category = "Black & White")
 	bool bForwardInput = true;

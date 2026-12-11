@@ -282,6 +282,8 @@ void ABW1World::ApplyCamera(const FBW1CameraRaw& Cam, float Alpha)
 		Eye[i] = FMath::Lerp(PrevCamera.Eye[i], Cam.Eye[i], Alpha);
 		Focus[i] = FMath::Lerp(PrevCamera.Focus[i], Cam.Focus[i], Alpha);
 	}
+	// Lift the camera out of the water, still looking at what the game looks at.
+	Eye.Z = FMath::Max(Eye.Z, double(SeaLevel + CameraAboveSea));
 	const FVector Dir = Focus - Eye;
 	if (Dir.IsNearlyZero())
 	{
