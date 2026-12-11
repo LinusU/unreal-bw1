@@ -225,7 +225,14 @@ void ABW1Sky::Apply()
 	const float Lit = FMath::Max(SunUp, FMath::Min(0.02f, Glow));
 	const float Afterglow = Lit > 0.f ? Glow / Lit : 1.f;
 	Sun->SetIntensity(SunLight * Lit);
-	const FLinearColor Given(Afterglow, Afterglow, Afterglow);
+	// The game colours its light and its sky by the time of day, as well as ours does.
+	const FLinearColor LightTint(Shown.LightTint[0], Shown.LightTint[1], Shown.LightTint[2]);
+	const FLinearColor SkyTint(Shown.SkyTint[0], Shown.SkyTint[1], Shown.SkyTint[2]);
+	if (!Sun->GetLightColor().Equals(LightTint, 1e-3f))
+	{
+		Sun->SetLightColor(LightTint, /*bSRGB=*/false);
+	}
+	const FLinearColor Given = SkyTint * Afterglow;
 	if (!Air->SkyAndAerialPerspectiveLuminanceFactor.Equals(Given, 1e-3f))
 	{
 		Air->SetSkyAndAerialPerspectiveLuminanceFactor(Given);

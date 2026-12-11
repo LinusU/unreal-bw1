@@ -85,6 +85,9 @@ pub struct Bw1Sky {
     pub day: f32,
     /// How much of the moon is lit, 0 to 1.
     pub moon: f32,
+    /// The hue of the game's sky and of its light now, against theirs by day.
+    pub sky_tint: [f32; 3],
+    pub light_tint: [f32; 3],
 }
 
 #[repr(C)]
@@ -296,6 +299,8 @@ pub unsafe extern "C" fn bw1_poll(h: *mut Handle, out: *mut Bw1Status) -> i32 {
         dusk_end: sky.dusk_end,
         day: sky.day,
         moon: sky.moon,
+        sky_tint: sky.sky_tint,
+        light_tint: sky.light_tint,
     };
     h.entities.clear();
     for e in &snap.entities {

@@ -1163,11 +1163,13 @@ void ABW1World::SaveCompare(int32 Width, int32 Height, const TArray<FColor>& Ren
 	const FBW1SkyRaw& Time = Status.Sky;
 	FString Info = FString::Printf(TEXT("{\n  \"frame\": %llu,\n  \"virtual_s\": %.3f,\n  \"cursor\": [%.4f, %.4f],\n")
 		TEXT("  \"camera\": { \"eye\": [%.1f, %.1f, %.1f], \"focus\": [%.1f, %.1f, %.1f], \"fov_deg\": %.2f },\n")
-		TEXT("  \"sky\": { \"hour\": %.4f, \"night\": %.4f, \"dusk_start\": %.4f, \"dusk_end\": %.4f, \"day\": %.4f, \"moon\": %.4f },\n")
+		TEXT("  \"sky\": { \"hour\": %.4f, \"night\": %.4f, \"dusk_start\": %.4f, \"dusk_end\": %.4f, \"day\": %.4f, \"moon\": %.4f, ")
+		TEXT("\"sky_tint\": [%.4f, %.4f, %.4f], \"light_tint\": [%.4f, %.4f, %.4f] },\n")
 		TEXT("  \"entities\": ["),
 		Status.Frame, Status.VirtualSeconds, CompareCursor.X, CompareCursor.Y,
 		Cam.Eye[0], Cam.Eye[1], Cam.Eye[2], Cam.Focus[0], Cam.Focus[1], Cam.Focus[2], Cam.FovDeg,
-		Time.Hour, Time.Night, Time.DuskStart, Time.DuskEnd, Time.Day, Time.Moon);
+		Time.Hour, Time.Night, Time.DuskStart, Time.DuskEnd, Time.Day, Time.Moon,
+		Time.SkyTint[0], Time.SkyTint[1], Time.SkyTint[2], Time.LightTint[0], Time.LightTint[1], Time.LightTint[2]);
 	for (int32 i = 0; i < CompareEntities.Num(); ++i)
 	{
 		const FBW1EntityRaw& E = CompareEntities[i];
@@ -1346,6 +1348,8 @@ bool ABW1World::LoadReplay(const FString& Dir)
 		(*Time)->TryGetNumberField(TEXT("dusk_end"), At.DuskEnd);
 		(*Time)->TryGetNumberField(TEXT("day"), At.Day);
 		(*Time)->TryGetNumberField(TEXT("moon"), At.Moon);
+		Numbers(*Time, TEXT("sky_tint"), At.SkyTint, 3);
+		Numbers(*Time, TEXT("light_tint"), At.LightTint, 3);
 		Sky->SetTime(At, /*bAtOnce=*/true);
 	}
 	ReplayDir = Dir;

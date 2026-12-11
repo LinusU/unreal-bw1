@@ -127,6 +127,9 @@ extern "C"
 		float Day;
 		/** How much of the moon is lit, 0 to 1. */
 		float Moon;
+		/** The hue of the game's sky and of its light now, against theirs by day: reddened at sunset, for one. */
+		float SkyTint[3] = { 1.f, 1.f, 1.f };
+		float LightTint[3] = { 1.f, 1.f, 1.f };
 	};
 
 	/** A patch of mist lying on the ground. */

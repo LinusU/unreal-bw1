@@ -47,6 +47,12 @@ const ADVISOR_3D: u32 = 0x1C;
 /// More than any of these lists hold.
 const LIST_MAX: usize = 64;
 const VISUAL_TIME: u32 = 0x00BF_3380;
+/// The colours the game gives the sky and the light at this time of day (ARGB).
+const SKY_COLOUR: u32 = 0x00FA_26A4;
+const LIGHT_COLOUR: u32 = 0x00FA_26C8;
+/// What they are by day, on the first land.
+const DAY_SKY_COLOUR: u32 = 0xBFD3C5;
+const DAY_LIGHT_COLOUR: u32 = 0xFCF5E4;
 /// What `LH3DSky::SetDayNightTimes` stored, as hours from midnight on either side of
 /// it: full day from, dusk until, dusk from, night until.
 const SKY_TIMES: u32 = 0x00FA_2694;
@@ -152,13 +158,33 @@ pub struct Sky {
     pub day: f32,
     /// How much of the moon is lit, 0 to 1.
     pub moon: f32,
+    /// The hue of the game's sky and of its light now, against theirs by day (each
+    /// as bright as white): reddened at sunset, for one.
+    pub sky_tint: [f32; 3],
+    pub light_tint: [f32; 3],
 }
 
 impl Default for Sky {
     /// Noon, with the times the game starts from.
     fn default() -> Self {
-        Self { hour: 12.0, night: 3.5, dusk_start: 7.5, dusk_end: 8.0, day: 8.5, moon: 1.0 }
+        Self { hour: 12.0, night: 3.5, dusk_start: 7.5, dusk_end: 8.0, day: 8.5, moon: 1.0, sky_tint: [1.0; 3], light_tint: [1.0; 3] }
     }
+}
+
+/// The hue of an RGB colour against another's, in linear light, scaled to be as
+/// bright as white. White when either is black.
+fn tint(colour: u32, against: u32) -> [f32; 3] {
+    let linear = |c: u32, shift: u32| ((c >> shift & 0xFF) as f32 / 255.0).powf(2.2);
+    let mut t = [0.0; 3];
+    for (i, shift) in [16, 8, 0].into_iter().enumerate() {
+        let base = linear(against, shift);
+        t[i] = if base > 0.0 { linear(colour, shift) / base } else { 0.0 };
+    }
+    let luminance = 0.2126 * t[0] + 0.7152 * t[1] + 0.0722 * t[2];
+    if colour & 0xFF_FFFF == 0 || luminance <= 0.0 {
+        return [1.0; 3];
+    }
+    t.map(|c| c / luminance)
 }
 
 impl Sky {
@@ -271,7 +297,10 @@ impl Reader {
         let (day, dusk_end, dusk_start, night) = (f(&times, 0), f(&times, 1), f(&times, 2), f(&times, 3));
         // Before the game has set its times they are all zero.
         let set = 0.0 <= night && night < dusk_start && dusk_start <= dusk_end && dusk_end < day && day <= 12.0;
-        let sky = Sky { hour: hour.rem_euclid(24.0), night, dusk_start, dusk_end, day, moon: Self::moon_lit(phase) };
+        let colour = |dd: &mut Drydock, at| dd.read(at, 4).map(|b| u32::from_le_bytes(b[..4].try_into().unwrap()));
+        let sky_tint = tint(colour(dd, SKY_COLOUR)?, DAY_SKY_COLOUR);
+        let light_tint = tint(colour(dd, LIGHT_COLOUR)?, DAY_LIGHT_COLOUR);
+        let sky = Sky { hour: hour.rem_euclid(24.0), night, dusk_start, dusk_end, day, moon: Self::moon_lit(phase), sky_tint, light_tint };
         Ok(if set && hour.is_finite() { sky } else { Sky { moon: sky.moon, ..Sky::default() } })
     }
 
