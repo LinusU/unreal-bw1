@@ -17,8 +17,12 @@ public:
 	void Load(const FString& GameRoot, TArray<TObjectPtr<UTexture2D>>& Keep);
 	void Set(const FBW1HudRaw& InState) { State = InState; }
 	void Clear() { FMemory::Memzero(State); }
+	/** Where a point of the world is on the canvas, if in front of the camera. */
+	using FProject = TFunctionRef<bool(const FVector& World, FVector2D& OnCanvas)>;
+	/** How high the ground is at a point of the map. */
+	using FGround = TFunctionRef<double(double X, double Y)>;
 	/** Draw over the game's picture, which fills Rect (in canvas units). */
-	void Draw(UCanvas* Canvas, const FBox2D& Rect, double Seconds) const;
+	void Draw(UCanvas* Canvas, const FBox2D& Rect, double Seconds, FProject Project, FGround Ground) const;
 
 private:
 	FBW1HudRaw State = {};

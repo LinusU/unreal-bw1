@@ -151,6 +151,15 @@ pub struct Bw1Prompt {
     pub left: u32,
 }
 
+/// A ring round a player's influence, in Unreal space (cm).
+#[repr(C)]
+pub struct Bw1Ring {
+    pub centre: [f32; 3],
+    pub radius: f32,
+    /// 0xAARRGGBB.
+    pub color: u32,
+}
+
 /// What the game shows over the picture, in its 800×600 screen.
 #[repr(C)]
 pub struct Bw1Hud {
@@ -162,6 +171,8 @@ pub struct Bw1Hud {
     pub lines: [Bw1Line; crate::hud::MAX_LINES],
     pub prompt_count: u32,
     pub prompts: [Bw1Prompt; crate::hud::MAX_PROMPTS],
+    pub ring_count: u32,
+    pub rings: [Bw1Ring; crate::hud::MAX_RINGS],
 }
 
 fn utf16<const N: usize>(s: &str) -> [u16; N] {
@@ -384,6 +395,10 @@ pub unsafe extern "C" fn bw1_hud(h: *mut Handle, out: *mut Bw1Hud) {
     out.line_count = hud.lines.len().min(crate::hud::MAX_LINES) as u32;
     for (o, l) in out.lines.iter_mut().zip(&hud.lines) {
         *o = Bw1Line { text: utf16(&l.text), color: l.color, size: l.size };
+    }
+    out.ring_count = hud.rings.len().min(crate::hud::MAX_RINGS) as u32;
+    for (o, r) in out.rings.iter_mut().zip(&hud.rings) {
+        *o = Bw1Ring { centre: ue(r.centre, 100.0), radius: r.radius * 100.0, color: r.color };
     }
     out.prompt_count = hud.prompts.len().min(crate::hud::MAX_PROMPTS) as u32;
     for (o, p) in out.prompts.iter_mut().zip(&hud.prompts) {

@@ -83,8 +83,30 @@ pub struct Prompt {
     pub left: bool,
 }
 
+/// The rings round each player's influence: `{ next, centre x y z, radius, ..,
+/// player at 0x2C }`.
+const RINGS: u32 = 0x00EB_9A14;
+const RING_SIZE: usize = 0x30;
+/// How high the camera is: the rings show from 100 up, fully from 200.
+const CAMERA_HEIGHT: u32 = 0x00EA_1DBC;
+pub const MAX_RINGS: usize = 4;
+/// The ring's colour, 0xRRGGBB, and its opacity once fully shown.
+const RING_RGB: u32 = 0x00FF_4646;
+const RING_ALPHA: f32 = 120.0;
+
+#[derive(Clone, Debug, Default, serde::Serialize)]
+pub struct Ring {
+    /// Game space, and its radius.
+    pub centre: [f32; 3],
+    pub radius: f32,
+    /// 0xAARRGGBB.
+    pub color: u32,
+}
+
 #[derive(Clone, Debug, Default, serde::Serialize)]
 pub struct Hud {
+    /// The rings round each player's influence.
+    pub rings: Vec<Ring>,
     /// The cinematic bars, 0 (none) to 1 (in).
     pub bars: f32,
     /// The subtitle box (left, top, right, bottom); only shown with lines.
@@ -105,7 +127,28 @@ pub fn read(dd: &mut Drydock, hand: Option<[f32; 3]>) -> Result<Hud> {
         read_lines(dd, game, &mut hud)?;
     }
     read_prompts(dd, hand, &mut hud)?;
+    read_rings(dd, &mut hud)?;
     Ok(hud)
+}
+
+/// `fn_00826C90`: hidden low down, fading in as the camera rises.
+fn read_rings(dd: &mut Drydock, hud: &mut Hud) -> Result<()> {
+    let h = f32::from_bits(dd.read_u32(CAMERA_HEIGHT)?);
+    if !(h > 100.0) {
+        return Ok(());
+    }
+    let alpha = if h >= 200.0 { 255.0 } else { (h - 100.0) * 0.01 * RING_ALPHA };
+    let mut node = dd.read_u32(RINGS)?;
+    while node != 0 && hud.rings.len() < MAX_RINGS {
+        let b = dd.read(node, RING_SIZE)?;
+        let f = |at: usize| f32::from_le_bytes(b[at..at + 4].try_into().unwrap());
+        let (centre, radius) = ([f(4), f(8), f(0xC)], f(0x10));
+        if centre.iter().all(|v| v.is_finite()) && radius > 0.0 && radius < 1e5 {
+            hud.rings.push(Ring { centre, radius, color: RING_RGB | (alpha.min(255.0) as u32) << 24 });
+        }
+        node = u32::from_le_bytes(b[0..4].try_into().unwrap());
+    }
+    Ok(())
 }
 
 fn read_lines(dd: &mut Drydock, game: u32, hud: &mut Hud) -> Result<()> {

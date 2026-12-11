@@ -23,6 +23,7 @@
 #include "Serialization/JsonReader.h"
 #include "Serialization/JsonSerializer.h"
 #include "Engine/Canvas.h"
+#include "Kismet/GameplayStatics.h"
 #include "Engine/Engine.h"
 #include "Engine/Texture2D.h"
 #include "Engine/GameViewportClient.h"
@@ -864,7 +865,24 @@ void ABW1World::DrawOverlay(UCanvas* Canvas)
 		const FIntPoint Pixels = VC && VC->Viewport ? VC->Viewport->GetSizeXY() : FIntPoint(Canvas->SizeX, Canvas->SizeY);
 		const float Scale = Canvas->GetDPIScale();
 		const FBox2D PixelRect = GameRect(Pixels);
-		Hud.Draw(Canvas, FBox2D(PixelRect.Min / Scale, PixelRect.Max / Scale), GetWorld()->GetRealTimeSeconds());
+		APlayerController* PC = GetWorld()->GetFirstPlayerController();
+		const auto Project = [PC, Scale](const FVector& At, FVector2D& OnCanvas)
+		{
+			FVector2D Pixel;
+			if (!PC || !UGameplayStatics::ProjectWorldToScreen(PC, At, Pixel))
+			{
+				return false;
+			}
+			OnCanvas = Pixel / Scale;
+			return true;
+		};
+		const auto Ground = [this](double X, double Y)
+		{
+			FHitResult Hit;
+			const bool bHit = GetWorld()->LineTraceSingleByChannel(Hit, FVector(X, Y, 1e6), FVector(X, Y, -1e5), ECC_WorldStatic);
+			return bHit ? Hit.ImpactPoint.Z : 0.0;
+		};
+		Hud.Draw(Canvas, FBox2D(PixelRect.Min / Scale, PixelRect.Max / Scale), GetWorld()->GetRealTimeSeconds(), Project, Ground);
 		return;
 	}
 	// The canvas can be sized to the camera's 4:3 view rather than the window, so

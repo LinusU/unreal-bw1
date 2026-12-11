@@ -129,8 +129,58 @@ void FBW1Hud::Load(const FString& GameRoot, TArray<TObjectPtr<UTexture2D>>& Keep
 	Keep.Add(Atmos);
 }
 
-void FBW1Hud::Draw(UCanvas* Canvas, const FBox2D& Rect, double Seconds) const
+void FBW1Hud::Draw(UCanvas* Canvas, const FBox2D& Rect, double Seconds, FProject Project, FGround Ground) const
 {
+	// The rings round each player's influence: a curtain on the ground, brightest at
+	// its foot.
+	for (uint32 r = 0; r < FMath::Min<uint32>(State.RingCount, UE_ARRAY_COUNT(State.Rings)); ++r)
+	{
+		const FBW1RingRaw& Ring = State.Rings[r];
+		const FLinearColor Color = Argb(Ring.Color);
+		constexpr int32 Columns = 240;
+		constexpr double Rows[] = { 0.0, 1500.0, 4000.0 };
+		constexpr float Fade[] = { 1.f, 0.55f, 0.f };
+		TArray<FCanvasUVTri> Tris;
+		bool bLast = false;
+		FVector2D Last[3];
+		for (int32 i = 0; i <= Columns; ++i)
+		{
+			const double A = UE_TWO_PI * i / Columns;
+			const double X = Ring.Centre[0] + Ring.Radius * FMath::Cos(A);
+			const double Y = Ring.Centre[1] + Ring.Radius * FMath::Sin(A);
+			const double Z = Ground(X, Y);
+			FVector2D Now[3];
+			bool bNow = true;
+			for (int32 k = 0; k < 3 && bNow; ++k)
+			{
+				bNow = Project(FVector(X, Y, Z + Rows[k]), Now[k]);
+			}
+			if (bNow && bLast)
+			{
+				for (int32 k = 0; k < 2; ++k)
+				{
+					const FLinearColor Low = Color.CopyWithNewOpacity(Color.A * Fade[k]);
+					const FLinearColor High = Color.CopyWithNewOpacity(Color.A * Fade[k + 1]);
+					FCanvasUVTri T;
+					T.V0_Pos = Last[k]; T.V1_Pos = Now[k]; T.V2_Pos = Now[k + 1];
+					T.V0_Color = Low; T.V1_Color = Low; T.V2_Color = High;
+					Tris.Add(T);
+					T.V0_Pos = Last[k]; T.V1_Pos = Now[k + 1]; T.V2_Pos = Last[k + 1];
+					T.V0_Color = Low; T.V1_Color = High; T.V2_Color = High;
+					Tris.Add(T);
+				}
+			}
+			bLast = bNow;
+			FMemory::Memcpy(Last, Now, sizeof(Now));
+		}
+		if (!Tris.IsEmpty())
+		{
+			FCanvasTriangleItem Item(Tris, Canvas->DefaultTexture->GetResource());
+			Item.BlendMode = SE_BLEND_Translucent;
+			Canvas->DrawItem(Item);
+		}
+	}
+
 	const double S = Rect.GetSize().X / GameWidth;
 	const double GameHeight = Rect.GetSize().Y / S;
 	const auto At = [&](double X, double Y) { return Rect.Min + FVector2D(X, Y) * S; };

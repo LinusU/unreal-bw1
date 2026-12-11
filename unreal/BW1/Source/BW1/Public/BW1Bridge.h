@@ -86,6 +86,15 @@ extern "C"
 		uint32 Left;
 	};
 
+	/** A ring round a player's influence, in Unreal space. */
+	struct FBW1RingRaw
+	{
+		float Centre[3];
+		float Radius;
+		/** 0xAARRGGBB. */
+		uint32 Color;
+	};
+
 	/** What the game shows over its picture, in its 800x600 screen. */
 	struct FBW1HudRaw
 	{
@@ -97,6 +106,8 @@ extern "C"
 		FBW1LineRaw Lines[4];
 		uint32 PromptCount;
 		FBW1PromptRaw Prompts[4];
+		uint32 RingCount;
+		FBW1RingRaw Rings[4];
 	};
 
 	/** The game's time of day. */
