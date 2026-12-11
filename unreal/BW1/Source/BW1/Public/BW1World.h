@@ -182,6 +182,7 @@ private:
 
 	FString ReplayDir;
 	int32 ReplayFramesLeft = 0;
+	int32 ReplayFramesHeld = 0;
 
 	ECompare Compare = ECompare::Idle;
 	/** Rendered frames left before the screenshot. */

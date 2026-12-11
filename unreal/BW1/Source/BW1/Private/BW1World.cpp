@@ -7,6 +7,11 @@
 #include "Kismet/KismetSystemLibrary.h"
 
 #include "Camera/CameraComponent.h"
+#include "ContentStreaming.h"
+#if WITH_EDITOR
+#include "ShaderCompiler.h"
+#include "TextureCompiler.h"
+#endif
 #include "Components/InstancedStaticMeshComponent.h"
 #include "EngineUtils.h"
 #include "Dom/JsonObject.h"
@@ -961,6 +966,22 @@ bool ABW1World::LoadReplay(const FString& Dir)
 
 void ABW1World::TickReplay()
 {
+	// The frames are counted once everything in view has its shaders and textures:
+	// until then things are drawn with stand-ins. Not waited for forever, though.
+	bool bLoading = IStreamingManager::Get().GetNumWantingResources() > 0;
+#if WITH_EDITOR
+	bLoading |= (GShaderCompilingManager && GShaderCompilingManager->IsCompiling())
+		|| FTextureCompilingManager::Get().GetNumRemainingTextures() > 0;
+#endif
+	if (!ReplayDir.IsEmpty() && ReplayFramesLeft > 0 && ReplayFramesHeld < 6000 && bLoading)
+	{
+		if (++ReplayFramesHeld % 600 == 0)
+		{
+			UE_LOG(LogBW1, Display, TEXT("Replay is waiting for shaders and textures"));
+		}
+		ReplayFramesLeft = FMath::Max(ReplayFramesLeft, 90);
+		return;
+	}
 	if (ReplayDir.IsEmpty() || --ReplayFramesLeft != 0)
 	{
 		if (ReplayFramesLeft == -10)

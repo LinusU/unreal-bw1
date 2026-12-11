@@ -65,8 +65,9 @@ Press Cmd+P to save the game's own frame and our render of the same frame to
 is paused while the lighting settles, up to about two seconds.
 
 Add `-BW1Replay=<that folder> -RenderOffscreen` to the `-game` command line to
-draw the recorded camera and objects again without running the game. It writes
-`replay.png` to the folder, then quits.
+draw the recorded camera and objects again without running the game. It waits for
+the shaders and textures in view, lets the lighting settle, writes `replay.png`
+to the folder, then quits.
 
 ## How it maps
 
