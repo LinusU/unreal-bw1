@@ -104,6 +104,24 @@ pub struct Bw1Status {
     pub hand_vertex_count: u32,
     pub hand_index_count: u32,
     pub hand_topology: u32,
+    /// How many animated objects [`bw1_posed`] gives.
+    pub posed_count: u32,
+}
+
+/// An animated object as the game poses it this frame (see [`bw1_posed`]).
+#[repr(C)]
+pub struct Bw1Posed {
+    /// The entity it is: drawn this way instead (bit 1 of its flags).
+    pub id: u32,
+    /// Its mesh index (for its material), and a number that changes only when its
+    /// triangles do.
+    pub mesh: i32,
+    pub topology: u32,
+    pub vertex_count: u32,
+    pub index_count: u32,
+    /// Valid until the next [`bw1_poll`].
+    pub vertices: *const Bw1HandVertex,
+    pub indices: *const u32,
 }
 
 pub struct Handle {
@@ -112,6 +130,11 @@ pub struct Handle {
     mists: Vec<Bw1Mist>,
     hand_vertices: Vec<Bw1HandVertex>,
     hand_indices: Vec<u32>,
+    /// Each posed object's id, mesh, topology and where its vertices and indices
+    /// start in the two lists after it.
+    posed: Vec<(u32, i32, u32, usize, usize)>,
+    posed_vertices: Vec<Bw1HandVertex>,
+    posed_indices: Vec<u32>,
     frame: Option<std::sync::Arc<crate::session::Frame>>,
 }
 
@@ -134,6 +157,9 @@ pub unsafe extern "C" fn bw1_start(config_json: *const c_char) -> *mut Handle {
             mists: Vec::new(),
             hand_vertices: Vec::new(),
             hand_indices: Vec::new(),
+            posed: Vec::new(),
+            posed_vertices: Vec::new(),
+            posed_indices: Vec::new(),
             frame: None,
         })),
         Err(e) => {
@@ -217,7 +243,7 @@ pub unsafe extern "C" fn bw1_poll(h: *mut Handle, out: *mut Bw1Status) -> i32 {
             id: e.id,
             mesh: e.mesh,
             object_type: e.object_type,
-            flags: e.morph as u32,
+            flags: e.morph as u32 | (e.posed as u32) << 1,
             sink: e.sink,
             axis_x: ue(c2, 1.0),
             axis_y: ue(c0, 1.0),
@@ -235,6 +261,15 @@ pub unsafe extern "C" fn bw1_poll(h: *mut Handle, out: *mut Bw1Status) -> i32 {
         color: m.color,
     }));
     out.mist_count = h.mists.len() as u32;
+    h.posed.clear();
+    h.posed_vertices.clear();
+    h.posed_indices.clear();
+    for p in &snap.posed {
+        let (v, i) = (h.posed_vertices.len(), h.posed_indices.len());
+        hand_to_unreal(p, &mut h.posed_vertices, &mut h.posed_indices);
+        h.posed.push((p.id, p.mesh, p.mesh_ptr, v, i));
+    }
+    out.posed_count = h.posed.len() as u32;
     h.hand_vertices.clear();
     h.hand_indices.clear();
     if let Some(hand) = &snap.hand {
@@ -248,7 +283,7 @@ pub unsafe extern "C" fn bw1_poll(h: *mut Handle, out: *mut Bw1Status) -> i32 {
 }
 
 /// The hand in Unreal space, wound the way Unreal draws front faces.
-fn hand_to_unreal(hand: &crate::hand::Hand, vertices: &mut Vec<Bw1HandVertex>, indices: &mut Vec<u32>) {
+fn hand_to_unreal(hand: &crate::skin::Posed, vertices: &mut Vec<Bw1HandVertex>, indices: &mut Vec<u32>) {
     vertices.extend(hand.positions.iter().zip(&hand.normals).zip(&hand.uvs).map(|((&p, &n), &uv)| Bw1HandVertex {
         position: ue(p, 100.0),
         normal: ue(n, 1.0),
@@ -283,6 +318,29 @@ pub unsafe extern "C" fn bw1_hand_vertices(h: *mut Handle) -> *const Bw1HandVert
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bw1_hand_indices(h: *mut Handle) -> *const u32 {
     unsafe { &*h }.hand_indices.as_ptr()
+}
+
+/// The `i`th animated object of the last [`bw1_poll`]. Returns 0 past the end.
+///
+/// # Safety
+/// `h` from [`bw1_start`]; `out` valid for writes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bw1_posed(h: *mut Handle, i: u32, out: *mut Bw1Posed) -> i32 {
+    let h = unsafe { &*h };
+    let Some(&(id, mesh, topology, v, ix)) = h.posed.get(i as usize) else { return 0 };
+    let (v_end, i_end) = h.posed.get(i as usize + 1).map_or((h.posed_vertices.len(), h.posed_indices.len()), |n| (n.3, n.4));
+    unsafe {
+        *out = Bw1Posed {
+            id,
+            mesh,
+            topology,
+            vertex_count: (v_end - v) as u32,
+            index_count: (i_end - ix) as u32,
+            vertices: h.posed_vertices.as_ptr().add(v),
+            indices: h.posed_indices.as_ptr().add(ix),
+        };
+    }
+    1
 }
 
 /// Pointer to the entities copied by the last [`bw1_poll`].

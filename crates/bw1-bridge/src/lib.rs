@@ -4,9 +4,11 @@
 pub mod drydock;
 pub mod ffi;
 pub mod game;
+pub mod anim;
 pub mod hand;
 pub mod runner;
 pub mod session;
+pub mod skin;
 
 pub use game::{Camera, Entity, Snapshot};
 pub use session::{Config, Session};

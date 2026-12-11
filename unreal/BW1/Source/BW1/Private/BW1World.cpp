@@ -188,6 +188,7 @@ void ABW1World::Tick(float DeltaSeconds)
 		TConstArrayView<FBW1MistRaw> Patches;
 		TConstArrayView<FBW1HandVertexRaw> HandVertices;
 		TConstArrayView<uint32> HandIndices;
+		TArray<FBW1PosedRaw> PosedObjects;
 		// Asked before polling, so a held game's poll is of the held frame.
 		const bool bHeld = Compare == ECompare::AwaitingHold && Bridge->IsHeld();
 		const EBW1Poll Poll = Bridge->Poll(Status, Entities, Patches);
@@ -216,6 +217,7 @@ void ABW1World::Tick(float DeltaSeconds)
 			ClearEffects();
 			ApplyMists({});
 			ApplyHand(INDEX_NONE, 0, {}, {});
+			ApplyPosed({});
 		}
 		else if (Status.Frame != LastFrame)
 		{
@@ -245,6 +247,8 @@ void ABW1World::Tick(float DeltaSeconds)
 			ApplyEntities(Entities);
 			ApplyMists(Patches);
 			ApplyHand(Status.HandMesh, Status.HandTopology, HandVertices, HandIndices);
+			Bridge->Posed(Status, PosedObjects);
+			ApplyPosed(PosedObjects);
 			if (Sky)
 			{
 				Sky->SetTime(Status.Sky, /*bAtOnce=*/false);
@@ -262,7 +266,12 @@ void ABW1World::Tick(float DeltaSeconds)
 			// Show the hand where it is in the held frame too.
 			ApplyHand(Status.HandMesh, Status.HandTopology, HandVertices, HandIndices);
 			PoseHand(1.f);
-			HandFrom = HandTo;
+			Hand.Settle();
+			PosePosed(1.f);
+			for (auto& [Id, Mesh] : Posed)
+			{
+				Mesh.Settle();
+			}
 			// The game as it is held, so this moment can be played on from later.
 			CompareDir = ResolveProjectPath(CompareDirectory) / FDateTime::Now().ToString(TEXT("%Y%m%d-%H%M%S"));
 			IFileManager::Get().MakeDirectory(*CompareDir, /*Tree=*/true);
@@ -277,6 +286,7 @@ void ABW1World::Tick(float DeltaSeconds)
 			const float Alpha = FMath::Clamp(float((FPlatformTime::Seconds() - CameraBlendStart) / CameraBlendDuration), 0.f, 1.f);
 			ApplyCamera(NextCamera, Alpha);
 			PoseHand(Alpha);
+			PosePosed(Alpha);
 		}
 		// Bridge may have just been reset above.
 		if (Bridge && bShowOriginal)
@@ -557,75 +567,8 @@ void ABW1World::ApplyMists(TConstArrayView<FBW1MistRaw> Patches)
 
 void ABW1World::ApplyHand(int32 Mesh, uint32 Topology, TConstArrayView<FBW1HandVertexRaw> Vertices, TConstArrayView<uint32> Indices)
 {
-	using namespace UE::Geometry;
-	if (Vertices.IsEmpty() || Indices.Num() < 3)
+	Hand.Apply(RootComponent, Mesh, Topology, Vertices, Indices, [this, Mesh]() -> UMaterialInterface*
 	{
-		if (Hand)
-		{
-			Hand->SetVisibility(false);
-		}
-		HandFrom.Reset();
-		HandTo.Reset();
-		HandShown.Reset();
-		return;
-	}
-	if (!Hand)
-	{
-		Hand = NewObject<UDynamicMeshComponent>(this, TEXT("Hand"));
-		Hand->SetupAttachment(RootComponent);
-		Hand->SetMobility(EComponentMobility::Movable);
-		Hand->SetCollisionEnabled(ECollisionEnabled::NoCollision);
-		Hand->RegisterComponent();
-	}
-	// Moving on from where it is shown, unless it was not there to move from.
-	const bool bMoves = Mesh == HandMesh && Topology == HandTopology && HandShown.Num() == Vertices.Num() && Hand->IsVisible();
-	if (!bMoves)
-	{
-		// The game's triangles share their corners. Where more than two of them meet
-		// at an edge, which a dynamic mesh cannot hold, a triangle gets corners of
-		// its own.
-		FDynamicMesh3 Built;
-		Built.EnableAttributes();
-		FDynamicMeshUVOverlay* UVs = Built.Attributes()->PrimaryUV();
-		FDynamicMeshNormalOverlay* Normals = Built.Attributes()->PrimaryNormals();
-		HandSource.Reset();
-		// Each vertex has its own UV and normal, with the same id as the vertex.
-		const auto Add = [&](int32 Source)
-		{
-			const FBW1HandVertexRaw& V = Vertices[Source];
-			HandSource.Add(Source);
-			UVs->AppendElement(FVector2f(V.UV[0], V.UV[1]));
-			Normals->AppendElement(FVector3f(V.Normal[0], V.Normal[1], V.Normal[2]));
-			return Built.AppendVertex(FVector3d(V.Position[0], V.Position[1], V.Position[2]));
-		};
-		TArray<int32> Shared;
-		Shared.Init(INDEX_NONE, Vertices.Num());
-		for (int32 i = 0; i + 2 < Indices.Num(); i += 3)
-		{
-			const int32 Corners[3] = { int32(Indices[i]), int32(Indices[i + 1]), int32(Indices[i + 2]) };
-			if (!Vertices.IsValidIndex(Corners[0]) || !Vertices.IsValidIndex(Corners[1]) || !Vertices.IsValidIndex(Corners[2])
-				|| Corners[0] == Corners[1] || Corners[1] == Corners[2] || Corners[0] == Corners[2])
-			{
-				continue;
-			}
-			FIndex3i Ids;
-			for (int32 K = 0; K < 3; ++K)
-			{
-				int32& Id = Shared[Corners[K]];
-				Ids[K] = Id = Id == INDEX_NONE ? Add(Corners[K]) : Id;
-			}
-			int32 Triangle = Built.AppendTriangle(Ids);
-			if (Triangle < 0)
-			{
-				Ids = FIndex3i(Add(Corners[0]), Add(Corners[1]), Add(Corners[2]));
-				Triangle = Built.AppendTriangle(Ids);
-			}
-			if (Triangle >= 0)
-			{
-				UVs->SetTriangle(Triangle, Ids);
-				Normals->SetTriangle(Triangle, Ids);
-			}
-		}
 		// The hand's own material (made by the BW1Import commandlet), with its mesh's texture.
 		static const TCHAR* SkinPath = TEXT("/Game/Imported/Materials/M_Hand.M_Hand");
 		UStaticMesh* Source = Meshes.IsValidIndex(Mesh) ? Meshes[Mesh].Get() : nullptr;
@@ -634,65 +577,51 @@ void ABW1World::ApplyHand(int32 Mesh, uint32 Topology, TConstArrayView<FBW1HandV
 		UTexture* Texture = nullptr;
 		if (Skin && Painted && Painted->GetTextureParameterValue(FHashedMaterialParameterInfo(TEXT("BaseTexture")), Texture) && Texture)
 		{
-			UMaterialInstanceDynamic* Instance = UMaterialInstanceDynamic::Create(Skin, Hand);
+			UMaterialInstanceDynamic* Instance = UMaterialInstanceDynamic::Create(Skin, this);
 			Instance->SetTextureParameterValue(TEXT("BaseTexture"), Texture);
-			Hand->SetMaterial(0, Instance);
+			return Instance;
 		}
-		else
-		{
-			UE_CLOG(!Skin, LogBW1, Warning, TEXT("No hand material: run the BW1Import commandlet again"));
-			Hand->SetMaterial(0, Painted);
-		}
-		Hand->SetMesh(MoveTemp(Built));
-		HandMesh = Mesh;
-		HandTopology = Topology;
-		HandShown = Vertices;
-	}
-	HandFrom = HandShown;
-	HandTo = Vertices;
-	Hand->SetVisibility(true);
+		UE_CLOG(!Skin, LogBW1, Warning, TEXT("No hand material: run the BW1Import commandlet again"));
+		return Painted;
+	});
 }
 
 void ABW1World::PoseHand(float Alpha)
 {
-	using namespace UE::Geometry;
-	if (!Hand || !Hand->IsVisible() || HandTo.Num() != HandFrom.Num() || HandTo.IsEmpty())
+	Hand.Pose(Alpha);
+}
+
+void ABW1World::ApplyPosed(TConstArrayView<FBW1PosedRaw> Objects)
+{
+	TSet<uint32> Seen;
+	for (const FBW1PosedRaw& P : Objects)
 	{
-		return;
+		Seen.Add(P.Id);
+		const int32 Mesh = P.Mesh;
+		Posed.FindOrAdd(P.Id).Apply(RootComponent, Mesh, P.Topology,
+			TConstArrayView<FBW1HandVertexRaw>(P.Vertices, P.VertexCount), TConstArrayView<uint32>(P.Indices, P.IndexCount),
+			[this, Mesh]() -> UMaterialInterface*
+			{
+				const UStaticMesh* Source = Meshes.IsValidIndex(Mesh) ? Meshes[Mesh].Get() : nullptr;
+				return Source ? Source->GetMaterial(0) : nullptr;
+			});
 	}
-	HandShown.SetNum(HandTo.Num());
-	for (int32 i = 0; i < HandTo.Num(); ++i)
+	for (auto It = Posed.CreateIterator(); It; ++It)
 	{
-		const FBW1HandVertexRaw& A = HandFrom[i];
-		const FBW1HandVertexRaw& B = HandTo[i];
-		FBW1HandVertexRaw& V = HandShown[i];
-		FVector3f Normal;
-		for (int32 K = 0; K < 3; ++K)
+		if (!Seen.Contains(It.Key()))
 		{
-			V.Position[K] = FMath::Lerp(A.Position[K], B.Position[K], Alpha);
-			Normal[K] = FMath::Lerp(A.Normal[K], B.Normal[K], Alpha);
+			It.Value().Destroy();
+			It.RemoveCurrent();
 		}
-		Normal.Normalize();
-		V.Normal[0] = Normal.X;
-		V.Normal[1] = Normal.Y;
-		V.Normal[2] = Normal.Z;
-		V.UV[0] = B.UV[0];
-		V.UV[1] = B.UV[1];
 	}
-	FDynamicMesh3* Mesh = Hand->GetMesh();
-	if (!Mesh || Mesh->MaxVertexID() != HandSource.Num())
+}
+
+void ABW1World::PosePosed(float Alpha)
+{
+	for (auto& [Id, Mesh] : Posed)
 	{
-		return;
+		Mesh.Pose(Alpha);
 	}
-	FDynamicMeshNormalOverlay* Normals = Mesh->Attributes()->PrimaryNormals();
-	for (int32 Id = 0; Id < HandSource.Num(); ++Id)
-	{
-		const FBW1HandVertexRaw& V = HandShown[HandSource[Id]];
-		Mesh->SetVertex(Id, FVector3d(V.Position[0], V.Position[1], V.Position[2]));
-		Normals->SetElement(Id, FVector3f(V.Normal[0], V.Normal[1], V.Normal[2]));
-	}
-	// Moves the vertices and normals the hand is drawn with, and its bounds.
-	Hand->FastNotifyPositionsUpdated(/*bNormals=*/true);
 }
 
 void ABW1World::ApplyEntities(TConstArrayView<FBW1EntityRaw> Entities)
@@ -722,6 +651,10 @@ void ABW1World::ApplyEntities(TConstArrayView<FBW1EntityRaw> Entities)
 				ByMesh.FindOrAdd(Tree.Key).Add(Tree.Value);
 			}
 			continue;
+		}
+		if (E.Flags & 2)
+		{
+			continue; // drawn posed (ApplyPosed)
 		}
 		ByMesh.FindOrAdd(E.Mesh >= 0 && (E.Flags & 1) ? E.Mesh | MorphKey : E.Mesh).Add(Transform);
 	}
@@ -1221,6 +1154,8 @@ bool ABW1World::LoadReplay(const FString& Dir)
 		E.Mesh = int32(J->GetNumberField(TEXT("mesh")));
 		J->TryGetNumberField(TEXT("id"), E.Id);
 		J->TryGetNumberField(TEXT("flags"), E.Flags);
+		// Poses are not recorded: draw animated objects as they stand.
+		E.Flags &= ~2u;
 		J->TryGetNumberField(TEXT("sink"), E.Sink);
 		Numbers(J, TEXT("origin"), E.Origin, 3);
 		// Older comparisons recorded no orientation.

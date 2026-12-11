@@ -19,7 +19,7 @@ extern "C"
 		uint32 Id;
 		int32 Mesh;
 		uint32 ObjectType;
-		/** Bit 0: draped over the terrain. */
+		/** Bit 0: draped over the terrain. Bit 1: drawn posed instead (see FBW1Bridge::Posed). */
 		uint32 Flags;
 		/** Lower the object by this (negative) fraction of its mesh's height. */
 		float Sink;
@@ -35,6 +35,20 @@ extern "C"
 		float Position[3];
 		float Normal[3];
 		float UV[2];
+	};
+
+	/** An animated object as the game poses it this frame. */
+	struct FBW1PosedRaw
+	{
+		/** The entity it is. */
+		uint32 Id;
+		/** Its mesh index (for its material), and a number that changes only when its triangles do. */
+		int32 Mesh;
+		uint32 Topology;
+		uint32 VertexCount;
+		uint32 IndexCount;
+		const FBW1HandVertexRaw* Vertices;
+		const uint32* Indices;
 	};
 
 	/** The game's time of day. */
@@ -80,6 +94,8 @@ extern "C"
 		uint32 HandIndexCount;
 		/** Changes only when the hand's triangles do. */
 		uint32 HandTopology;
+		/** How many animated objects Posed gives. */
+		uint32 PosedCount;
 	};
 }
 
@@ -106,6 +122,8 @@ public:
 	FString GetError() const;
 	/** The player's hand as of the last Poll: its vertices, and its triangles wound for Unreal. */
 	void Hand(const FBW1StatusRaw& Status, TConstArrayView<FBW1HandVertexRaw>& OutVertices, TConstArrayView<uint32>& OutIndices) const;
+	/** The animated objects as of the last Poll, valid until the next. */
+	void Posed(const FBW1StatusRaw& Status, TArray<FBW1PosedRaw>& Out) const;
 
 	void MouseMove(float U, float V, float Aspect);
 	void MouseButton(uint32 Button, bool bDown);
@@ -139,6 +157,7 @@ private:
 	const FBW1MistRaw* (*MistsFn)(void*) = nullptr;
 	const FBW1HandVertexRaw* (*HandVerticesFn)(void*) = nullptr;
 	const uint32* (*HandIndicesFn)(void*) = nullptr;
+	int32 (*PosedFn)(void*, uint32, FBW1PosedRaw*) = nullptr;
 	void (*MouseMoveFn)(void*, float, float, float) = nullptr;
 	void (*MouseButtonFn)(void*, uint32, int32) = nullptr;
 	void (*WheelFn)(void*, int32) = nullptr;

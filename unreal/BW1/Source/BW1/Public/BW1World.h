@@ -5,6 +5,7 @@
 #include "CoreMinimal.h"
 #include "GameFramework/Actor.h"
 #include "BW1Bridge.h"
+#include "BW1Posed.h"
 #include "BW1World.generated.h"
 
 class ABW1Effect;
@@ -209,6 +210,10 @@ private:
 	void ApplyHand(int32 Mesh, uint32 Topology, TConstArrayView<FBW1HandVertexRaw> Vertices, TConstArrayView<uint32> Indices);
 	/** Show the hand Alpha of the way from where it was to where the game has it now. */
 	void PoseHand(float Alpha);
+	/** Take the animated objects as the game posed them in a new frame, and drop the rest. */
+	void ApplyPosed(TConstArrayView<FBW1PosedRaw> Objects);
+	/** Show the animated objects Alpha of the way to their pose in the game's last frame. */
+	void PosePosed(float Alpha);
 	void ForwardMouse();
 	void SetShowOriginal(bool bOn);
 	void ShapeWindow();
@@ -246,18 +251,9 @@ private:
 	TMap<uint32, FBW1MistRaw> MistsShown;
 
 	/** The player's hand, skinned by the bridge. */
-	UPROPERTY(Transient)
-	TObjectPtr<UDynamicMeshComponent> Hand;
-	/** What the hand's triangles are made of now: its mesh index and the game's topology number. */
-	int32 HandMesh = INDEX_NONE;
-	uint32 HandTopology = 0;
-	/** Which of the game's vertices each of the drawn mesh's vertices is. */
-	TArray<int32> HandSource;
-	/** The game's hand in the last frame but one (as it was shown then) and in the last. */
-	TArray<FBW1HandVertexRaw> HandFrom;
-	TArray<FBW1HandVertexRaw> HandTo;
-	/** The game's vertices as shown now. */
-	TArray<FBW1HandVertexRaw> HandShown;
+	FBW1PosedMesh Hand;
+	/** Animated objects, skinned by the bridge, by entity id. */
+	TMap<uint32, FBW1PosedMesh> Posed;
 
 	uint64 LastFrame = 0;
 	FBW1CameraRaw PrevCamera = {};

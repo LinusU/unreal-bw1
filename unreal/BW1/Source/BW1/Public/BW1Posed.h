@@ -1,0 +1,40 @@
+// A mesh the bridge poses every frame (the hand, animated villagers): drawn as a
+// dynamic mesh whose vertices move from one game frame's pose to the next.
+#pragma once
+
+#include "CoreMinimal.h"
+#include "BW1Bridge.h"
+
+class UDynamicMeshComponent;
+class UMaterialInterface;
+class USceneComponent;
+
+class BW1_API FBW1PosedMesh
+{
+public:
+	/**
+	 * Take the pose of a new game frame. It is then shown moving there from where it
+	 * is shown now (see Pose). With no vertices it is hidden. The triangles are built
+	 * again only when the mesh or the topology changes, and then Material is used.
+	 */
+	void Apply(USceneComponent* Parent, int32 Mesh, uint32 Topology, TConstArrayView<FBW1HandVertexRaw> Vertices,
+		TConstArrayView<uint32> Indices, TFunctionRef<UMaterialInterface*()> Material);
+	/** Show it Alpha of the way from where it was to the pose of the last Apply. */
+	void Pose(float Alpha);
+	/** Stop moving: show the last pose as it is from now on. */
+	void Settle();
+	void Destroy();
+	bool IsShown() const;
+
+private:
+	UDynamicMeshComponent* Component = nullptr;
+	/** What the triangles are made of now: its mesh index and the game's topology number. */
+	int32 Mesh = INDEX_NONE;
+	uint32 Topology = 0;
+	/** Which of the game's vertices each of the drawn mesh's vertices is. */
+	TArray<int32> Source;
+	/** The game's vertices in the frame before last (as shown then), in the last, and as shown now. */
+	TArray<FBW1HandVertexRaw> From;
+	TArray<FBW1HandVertexRaw> To;
+	TArray<FBW1HandVertexRaw> Shown;
+};

@@ -103,7 +103,7 @@ const INFO_NAME: usize = 0x18;
 const G3D_FLAGS2: usize = 0x08;
 const G3D_MATRIX: usize = 0x14;
 const G3D_MESH: usize = 0x7C;
-const G3D_SIZE: usize = 0x80;
+const G3D_SIZE: usize = 0x88;
 /// Vtables of the `LH3DObject` classes whose `IsMorphWithLand` is true: the game
 /// moves their vertices up and down to follow the ground (forests, town centres…).
 const MORPH_VTABLES: [u32; 2] = [0x009A_2E34, 0x009A_2BFC];
@@ -174,6 +174,8 @@ pub struct Entity {
     pub morph: bool,
     /// How far to lower the object, as a (negative) fraction of its mesh's height.
     pub sink: f32,
+    /// Drawn as a posed mesh in [`Snapshot::posed`] instead.
+    pub posed: bool,
 }
 
 /// A patch of mist lying on the land, as a level script's `CREATE_MIST` puts down.
@@ -201,7 +203,9 @@ pub struct Snapshot {
     pub entities: Vec<Entity>,
     pub mists: Vec<Mist>,
     /// The player's hand, when the game draws it.
-    pub hand: Option<crate::hand::Hand>,
+    pub hand: Option<crate::skin::Posed>,
+    /// Animated objects in their pose this frame, by entity id.
+    pub posed: Vec<crate::skin::Posed>,
 }
 
 /// State that only needs reading once per loaded level.
@@ -216,7 +220,8 @@ pub struct Reader {
     info_cache: HashMap<u32, (u32, String)>,
     pub names: HashMap<u32, String>,
     /// The hand's mesh in its bones' spaces.
-    hand: Option<crate::hand::Skin>,
+    hand: Option<crate::skin::Skin>,
+    animator: crate::anim::Animator,
 }
 
 impl Reader {
@@ -319,17 +324,20 @@ impl Reader {
         Ok(())
     }
 
-    pub fn entities(&mut self, dd: &mut Drydock) -> Result<Vec<Entity>> {
+    pub fn entities(&mut self, dd: &mut Drydock) -> Result<(Vec<Entity>, Vec<crate::skin::Posed>)> {
         if self.mesh_index.is_empty() {
             self.load_mesh_pack(dd)?;
         }
         let count = (dd.read_u32(DRAW_OBJECT_COUNT)? as usize).min(DRAW_OBJECT_MAX);
-        if count == 0 {
-            return Ok(Vec::new());
+        let mut objects = Vec::new();
+        if count != 0 {
+            let ptrs = words(&dd.read(DRAW_OBJECTS, count * 4)?);
+            let active = words(&dd.read(DRAW_OBJECT_ACTIVE, count * 4)?);
+            objects.extend(ptrs.iter().zip(&active).filter(|(p, a)| **p != 0 && **a != 0).map(|(p, _)| *p));
         }
-        let ptrs = words(&dd.read(DRAW_OBJECTS, count * 4)?);
-        let active = words(&dd.read(DRAW_OBJECT_ACTIVE, count * 4)?);
-        let objects: Vec<u32> = ptrs.iter().zip(&active).filter(|(p, a)| **p != 0 && **a != 0).map(|(p, _)| *p).collect();
+        if objects.is_empty() {
+            return Ok((Vec::new(), Vec::new()));
+        }
 
         let obj_mem = Gather::read(dd, objects.iter().map(|&p| (p, OBJ_SIZE)))?;
         let mut g3d_ptrs = Vec::with_capacity(objects.len());
@@ -369,6 +377,7 @@ impl Reader {
         let flags = Self::flags(dd, &objects, &obj_mem)?;
 
         let mut out = Vec::with_capacity(pieces.len());
+        let mut posed = Vec::new();
         for &(o, g) in &pieces {
             if g == 0 {
                 continue;
@@ -403,13 +412,23 @@ impl Reader {
             let info = obj_mem.u32(o + OBJ_INFO as u32).unwrap_or(0);
             let (object_type, name) = self.info_cache.get(&info).cloned().unwrap_or((u32::MAX, String::new()));
             self.names.entry(object_type).or_insert(name);
-            out.push(Entity { id: o, serial: obj_mem.u32(o + OBJ_SERIAL as u32).unwrap_or(0), mesh, mesh_ptr, matrix, object_type, morph, sink });
+            let mut is_posed = false;
+            if g3d_mem.u32(g) == Some(crate::anim::ANIMATED_VTABLE) {
+                let anim = g3d_mem.u32(g + crate::anim::G3D_ANIM).unwrap_or(0);
+                let time = g3d_mem.u32(g + crate::anim::G3D_ANIM_TIME).unwrap_or(0) as i32;
+                if let Some(mut p) = self.animator.pose(dd, mesh_ptr, mesh, anim, time, &matrix)? {
+                    p.id = o;
+                    posed.push(p);
+                    is_posed = true;
+                }
+            }
+            out.push(Entity { id: o, serial: obj_mem.u32(o + OBJ_SERIAL as u32).unwrap_or(0), mesh, mesh_ptr, matrix, object_type, morph, sink, posed: is_posed });
         }
-        Ok(out)
+        Ok((out, posed))
     }
 
     /// The player's hand, posed as the game draws it now.
-    pub fn hand(&mut self, dd: &mut Drydock) -> Result<Option<crate::hand::Hand>> {
+    pub fn hand(&mut self, dd: &mut Drydock) -> Result<Option<crate::skin::Posed>> {
         if self.mesh_index.is_empty() {
             self.load_mesh_pack(dd)?;
         }
@@ -508,6 +527,7 @@ impl Reader {
     pub fn reset(&mut self) {
         self.mesh_index.clear();
         self.hand = None;
+        self.animator.reset();
     }
 }
 

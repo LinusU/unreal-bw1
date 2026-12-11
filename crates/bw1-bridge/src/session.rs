@@ -139,7 +139,7 @@ impl Session {
         snap.land = land;
         snap.camera = Reader::camera(&mut self.dd)?;
         snap.sky = Reader::sky(&mut self.dd)?;
-        snap.entities = self.reader.entities(&mut self.dd)?;
+        (snap.entities, snap.posed) = self.reader.entities(&mut self.dd)?;
         snap.mists = Reader::mists(&mut self.dd)?;
         snap.hand = self.reader.hand(&mut self.dd)?;
         Ok(snap)
