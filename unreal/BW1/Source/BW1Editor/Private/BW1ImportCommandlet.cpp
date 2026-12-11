@@ -16,35 +16,40 @@
 #include "Engine/StaticMesh.h"
 #include "Engine/StaticMeshActor.h"
 #include "Engine/Texture2D.h"
+#include "HAL/IConsoleManager.h"
+#include "Engine/Texture2DArray.h"
 #include "FileHelpers.h"
 #include "IImageWrapper.h"
 #include "IImageWrapperModule.h"
 #include "Landscape.h"
 #include "LandscapeEditorSubsystem.h"
-#include "LandscapeLayerInfoObject.h"
+#include "LandscapeGrassType.h"
 #include "MaterialEditingLibrary.h"
 #include "Materials/Material.h"
 #include "Materials/MaterialExpressionComponentMask.h"
 #include "Materials/MaterialExpressionConstant.h"
 #include "Materials/MaterialExpressionConstant3Vector.h"
 #include "Materials/MaterialExpressionCustom.h"
+#include "Materials/MaterialExpressionLandscapeGrassOutput.h"
+#include "Materials/MaterialExpressionLandscapeLayerCoords.h"
 #include "Materials/MaterialExpressionMultiply.h"
 #include "Materials/MaterialExpressionCameraPositionWS.h"
 #include "Materials/MaterialExpressionCameraVectorWS.h"
 #include "Materials/MaterialExpressionPerInstanceCustomData.h"
+#include "Materials/MaterialExpressionPerInstanceRandom.h"
 #include "Materials/MaterialExpressionPixelNormalWS.h"
 #include "Materials/MaterialExpressionVertexInterpolator.h"
+#include "Materials/MaterialExpressionVertexNormalWS.h"
 #include "Materials/MaterialExpressionPixelDepth.h"
 #include "Materials/MaterialExpressionScalarParameter.h"
 #include "Materials/MaterialExpressionSingleLayerWaterMaterialOutput.h"
+#include "Materials/MaterialExpressionTextureCoordinate.h"
 #include "Materials/MaterialExpressionTextureSampleParameter2D.h"
 #include "Materials/MaterialExpressionTextureObjectParameter.h"
 #include "Materials/MaterialExpressionTime.h"
 #include "Materials/MaterialExpressionTransformPosition.h"
 #include "Materials/MaterialExpressionVectorParameter.h"
 #include "Materials/MaterialExpressionWorldPosition.h"
-#include "Materials/MaterialExpressionLandscapeLayerBlend.h"
-#include "Materials/MaterialExpressionLandscapeLayerCoords.h"
 #include "Materials/MaterialInstanceConstant.h"
 #include "MeshDescription.h"
 #include "Misc/FileHelper.h"
@@ -106,25 +111,39 @@ namespace BW1Import
 		return Value;
 	}
 
-	/** Import a PNG as a texture asset. */
-	UTexture2D* ImportTexture(const FString& File, const FString& PackagePath, const FString& Name, bool bSRGB)
+	/** Decode a PNG or JPEG to 8-bit BGRA. */
+	bool LoadImage(const FString& File, TArray<uint8>& Bgra, int32& Width, int32& Height)
 	{
 		TArray<uint8> Compressed;
 		if (!FFileHelper::LoadFileToArray(Compressed, *File))
 		{
 			UE_LOG(LogBW1Import, Error, TEXT("Cannot read %s"), *File);
-			return nullptr;
+			return false;
 		}
 		IImageWrapperModule& Images = FModuleManager::LoadModuleChecked<IImageWrapperModule>(TEXT("ImageWrapper"));
-		TSharedPtr<IImageWrapper> Png = Images.CreateImageWrapper(EImageFormat::PNG);
-		TArray<uint8> Bgra;
-		if (!Png || !Png->SetCompressed(Compressed.GetData(), Compressed.Num()) || !Png->GetRaw(ERGBFormat::BGRA, 8, Bgra))
+		const EImageFormat Format = Images.DetectImageFormat(Compressed.GetData(), Compressed.Num());
+		TSharedPtr<IImageWrapper> Image = Format == EImageFormat::Invalid ? nullptr : Images.CreateImageWrapper(Format);
+		if (!Image || !Image->SetCompressed(Compressed.GetData(), Compressed.Num()) || !Image->GetRaw(ERGBFormat::BGRA, 8, Bgra))
 		{
 			UE_LOG(LogBW1Import, Error, TEXT("Cannot decode %s"), *File);
+			return false;
+		}
+		Width = Image->GetWidth();
+		Height = Image->GetHeight();
+		return true;
+	}
+
+	/** Import an image as a texture asset. */
+	UTexture2D* ImportTexture(const FString& File, const FString& PackagePath, const FString& Name, bool bSRGB)
+	{
+		TArray<uint8> Bgra;
+		int32 Width = 0, Height = 0;
+		if (!LoadImage(File, Bgra, Width, Height))
+		{
 			return nullptr;
 		}
 		UTexture2D* Tex = NewAsset<UTexture2D>(PackagePath, Name);
-		Tex->Source.Init(Png->GetWidth(), Png->GetHeight(), 1, 1, TSF_BGRA8, Bgra.GetData());
+		Tex->Source.Init(Width, Height, 1, 1, TSF_BGRA8, Bgra.GetData());
 		Tex->SRGB = bSRGB;
 		Tex->CompressionSettings = TC_Default;
 		Tex->LODGroup = TEXTUREGROUP_World;
@@ -161,9 +180,11 @@ namespace BW1Import
 		/** Vertices per side and the distance between them. */
 		int32 Size = 0;
 		float Spacing = 0.f;
+		/** World position of the first vertex. */
+		FVector2f Origin = FVector2f::ZeroVector;
 	};
 
-	FHeights ImportHeights(const FString& File, const FString& PackagePath, int32 Size, float Spacing, float ScaleZ)
+	FHeights ImportHeights(const FString& File, const FString& PackagePath, int32 Size, float Spacing, float ScaleZ, FVector2f Origin)
 	{
 		TArray<uint8> Raw;
 		if (!FFileHelper::LoadFileToArray(Raw, *File) || Raw.Num() != Size * Size * 2)
@@ -187,7 +208,7 @@ namespace BW1Import
 		Tex->AddressX = Tex->AddressY = TA_Clamp;
 		Tex->PostEditChange();
 		Save(Tex);
-		return { Tex, Size, Spacing };
+		return { Tex, Size, Spacing, Origin };
 	}
 
 	/**
@@ -210,11 +231,12 @@ namespace BW1Import
 		Map->SamplerType = SAMPLERTYPE_LinearGrayscale;
 		auto* Offset = Custom(M, -500, 700,
 			FString::Printf(
-				TEXT("float2 a = (Vertex.xy / %f + 0.5) / %d.0;\n")
-				TEXT("float2 b = (Origin.xy / %f + 0.5) / %d.0;\n")
+				TEXT("float2 a = ((Vertex.xy - float2(%f, %f)) / %f + 0.5) / %d.0;\n")
+				TEXT("float2 b = ((Origin.xy - float2(%f, %f)) / %f + 0.5) / %d.0;\n")
 				TEXT("float up = Texture2DSampleLevel(Map, MapSampler, a, 0).r - Texture2DSampleLevel(Map, MapSampler, b, 0).r;\n")
 				TEXT("return float3(0, 0, up);"),
-				Heights.Spacing, Heights.Size, Heights.Spacing, Heights.Size),
+				Heights.Origin.X, Heights.Origin.Y, Heights.Spacing, Heights.Size,
+				Heights.Origin.X, Heights.Origin.Y, Heights.Spacing, Heights.Size),
 			CMOT_Float3, { TEXT("Vertex"), TEXT("Origin"), TEXT("Map") });
 		Offset->Inputs[0].Input.Connect(0, Vertex);
 		Offset->Inputs[1].Input.Connect(0, Origin);
@@ -277,60 +299,891 @@ namespace BW1Import
 		return M;
 	}
 
+	/** One ground material: generated base colour, normal, roughness and height maps. */
+	struct FGroundLayer
+	{
+		/** Files are `<Name>_basecolor.jpg` and so on, in the terrain directory. */
+		const TCHAR* Name;
+		/** Side of one repeat on the ground, in cm. */
+		float Tile;
+		/**
+		 * How many times larger it is drawn from afar, where the close-up size would
+		 * only show its repeat. 1 for what should melt into one colour instead, as
+		 * grass does: blown up, its blades are logs.
+		 */
+		float Far;
+		/** Multiplies the base colour, to bring the layers into one palette. */
+		FLinearColor Tint;
+	};
+
+	/** In texture array order, which the terrain shader relies on. */
+	const FGroundLayer GroundLayers[] = {
+		{ TEXT("grass_lush"), 350.f, 1.f, FLinearColor(1.25f, 0.83f, 0.90f) },
+		{ TEXT("grass_wild"), 450.f, 1.f, FLinearColor(0.42f, 0.56f, 0.44f) },
+		{ TEXT("forest_floor"), 400.f, 1.f, FLinearColor(0.40f, 0.62f, 0.90f) },
+		{ TEXT("earth"), 500.f, 1.f, FLinearColor(0.64f, 0.51f, 0.37f) },
+		{ TEXT("sand_beach"), 600.f, 1.f, FLinearColor(0.33f, 0.27f, 0.215f) },
+		{ TEXT("shore_pebbles"), 400.f, 1.f, FLinearColor(1.10f, 1.02f, 0.90f) },
+		{ TEXT("scree"), 500.f, 2.7f, FLinearColor(0.34f, 0.30f, 0.26f) },
+		{ TEXT("rock_mossy"), 700.f, 1.f, FLinearColor(0.33f, 0.31f, 0.26f) },
+		{ TEXT("rock_cliff"), 900.f, 1.f, FLinearColor(1.f, 1.f, 1.f) },
+		{ TEXT("rock_crag"), 3200.f, 1.f, FLinearColor(0.44f, 0.385f, 0.31f) },
+	};
+	enum { FlatLayers = 8, CliffDetail = 8, CliffShape = 9 };
+	/** Average brightness of the cliff detail layer, which only lends its light and dark. */
+	const float CliffDetailBrightness = 0.30f;
+
+	/** The ground materials as two texture arrays, one slice per layer. */
+	struct FGround
+	{
+		/** Base colour, with height in alpha. */
+		UTexture2DArray* Color = nullptr;
+		/** Normal x and y, then roughness. */
+		UTexture2DArray* Detail = nullptr;
+	};
+
+	UTexture2DArray* MakeArray(const FString& PackagePath, const FString& Name, int32 Size, const TArray<uint8>& Bgra, bool bSRGB)
+	{
+		UTexture2DArray* Tex = NewAsset<UTexture2DArray>(PackagePath, Name);
+		Tex->Source.Init(Size, Size, UE_ARRAY_COUNT(GroundLayers), 1, TSF_BGRA8, Bgra.GetData());
+		Tex->SRGB = bSRGB;
+		Tex->CompressionSettings = TC_BC7;
+		Tex->LODGroup = TEXTUREGROUP_World;
+		Tex->AddressX = Tex->AddressY = TA_Wrap;
+		Tex->PostEditChange();
+		Save(Tex);
+		return Tex;
+	}
+
+	FGround ImportGround(const FString& Dir, const FString& PackagePath)
+	{
+		FGround Ground;
+		TArray<uint8> Color, Detail;
+		int32 Size = 0;
+		for (const FGroundLayer& Layer : GroundLayers)
+		{
+			TArray<uint8> Maps[4];
+			const TCHAR* Kinds[4] = { TEXT("basecolor"), TEXT("normal"), TEXT("roughness"), TEXT("height") };
+			for (int32 K = 0; K < 4; ++K)
+			{
+				int32 W = 0, H = 0;
+				if (!LoadImage(Dir / FString::Printf(TEXT("%s_%s.jpg"), Layer.Name, Kinds[K]), Maps[K], W, H))
+				{
+					return {};
+				}
+				if (W != H || (Size != 0 && W != Size))
+				{
+					UE_LOG(LogBW1Import, Error, TEXT("%s_%s is %dx%d: every terrain map must be the same square size"), Layer.Name, Kinds[K], W, H);
+					return {};
+				}
+				Size = W;
+			}
+			const int32 Pixels = Size * Size;
+			const int32 At = Color.AddUninitialized(Pixels * 4);
+			Detail.AddUninitialized(Pixels * 4);
+			for (int32 i = 0; i < Pixels; ++i)
+			{
+				const uint8* Base = &Maps[0][i * 4];
+				Color[At + i * 4 + 0] = Base[0];
+				Color[At + i * 4 + 1] = Base[1];
+				Color[At + i * 4 + 2] = Base[2];
+				Color[At + i * 4 + 3] = Maps[3][i * 4 + 1];
+				// BGRA: red is normal x, green is normal y, blue is roughness.
+				Detail[At + i * 4 + 0] = Maps[2][i * 4 + 1];
+				Detail[At + i * 4 + 1] = Maps[1][i * 4 + 1];
+				Detail[At + i * 4 + 2] = Maps[1][i * 4 + 2];
+				Detail[At + i * 4 + 3] = 255;
+			}
+		}
+		Ground.Color = MakeArray(PackagePath, TEXT("T_GroundColor"), Size, Color, true);
+		Ground.Detail = MakeArray(PackagePath, TEXT("T_GroundDetail"), Size, Detail, false);
+		return Ground;
+	}
+
+	/** A paint map: what grows where, one ground cover per channel. */
+	UTexture2D* ImportPaint(const FString& File, const FString& PackagePath, const FString& Name)
+	{
+		TArray<uint8> Bgra;
+		int32 Width = 0, Height = 0;
+		if (!LoadImage(File, Bgra, Width, Height))
+		{
+			return nullptr;
+		}
+		UTexture2D* Tex = NewAsset<UTexture2D>(PackagePath, Name);
+		Tex->Source.Init(Width, Height, 1, 1, TSF_BGRA8, Bgra.GetData());
+		Tex->SRGB = false;
+		Tex->CompressionSettings = TC_BC7;
+		Tex->LODGroup = TEXTUREGROUP_World;
+		Tex->AddressX = Tex->AddressY = TA_Clamp;
+		Tex->PostEditChange();
+		Save(Tex);
+		return Tex;
+	}
+
+	/** Where the landscape lies, for materials that look things up by world position. */
+	struct FLandFrame
+	{
+		FVector2f Origin = FVector2f::ZeroVector;
+		float Extent = 0.f;
+		float SeaLevel = 0.f;
+	};
+
 	/**
-	 * Landscape material: the game's own painted island as a macro colour map, with
-	 * each layer's game texture tiled as close-up detail and faded out with distance.
+	 * Shared by the terrain shaders: sampling a layer flat on the ground or wrapped
+	 * onto a rock face, and deciding what covers the ground at a point.
 	 */
-	UMaterial* MakeTerrainMaterial(const FString& PackagePath, UTexture2D* Albedo, const TArray<TPair<FName, UTexture2D*>>& Layers, float LandscapeQuads)
+	const TCHAR* GroundShaderCommon = TEXT(R"(
+struct FBW1Ground
+{
+	float Dist;
+
+	float Hash(float2 P)
+	{
+		float3 Q = frac(float3(P.xyx) * 0.1031);
+		Q += dot(Q, Q.yzx + 33.33);
+		return frac((Q.x + Q.y) * Q.z);
+	}
+
+	// Smooth noise, 0 to 1, with features about one unit across.
+	float Noise(float2 P)
+	{
+		float2 I = floor(P), F = frac(P);
+		F = F * F * (3 - 2 * F);
+		float A = lerp(Hash(I), Hash(I + float2(1, 0)), F.x);
+		float B = lerp(Hash(I + float2(0, 1)), Hash(I + float2(1, 1)), F.x);
+		return lerp(A, B, F.y);
+	}
+
+	float Cloudy(float2 P)
+	{
+		return Noise(P) * 0.55 + Noise(P * 2.13 + 17.1) * 0.3 + Noise(P * 4.31 + 43.7) * 0.15;
+	}
+
+	// One layer at one scale. C: base colour and height. D: tilt along u and v, and roughness.
+	void Tap(Texture2DArray Color, Texture2DArray Detail, SamplerState Smp, float2 UV, float2 Dx, float2 Dy, float Layer, out float4 C, out float3 D)
+	{
+		C = Color.SampleGrad(Smp, float3(UV, Layer), Dx, Dy);
+		float4 T = Detail.SampleGrad(Smp, float3(UV, Layer), Dx, Dy);
+		D = float3(T.x * 2 - 1, 1 - T.y * 2, T.z);
+	}
+
+	// One layer without its repeat: the ground is cut into triangles, and each
+	// corner brings the texture from a place of its own (after Mikkelsen's hex tiling).
+	void Patch(Texture2DArray Color, Texture2DArray Detail, SamplerState Smp, float2 UV, float2 Dx, float2 Dy, float Layer, out float4 C, out float3 D)
+	{
+		float2 S = float2(UV.x - 0.57735027 * UV.y, 1.15470054 * UV.y) * 1.8;
+		float2 I = floor(S);
+		float3 T = float3(frac(S), 0);
+		T.z = 1 - T.x - T.y;
+		float Up = step(0, -T.z), Sign = 2 * Up - 1;
+		float3 Wt = float3(-T.z * Sign, Up - T.y * Sign, Up - T.x * Sign);
+		Wt = pow(Wt, 4);
+		Wt /= Wt.x + Wt.y + Wt.z;
+		float2 Corner[3] = { I + float2(Up, Up), I + float2(Up, 1 - Up), I + float2(1 - Up, Up) };
+		C = 0;
+		D = 0;
+		float Sum = 0;
+		for (int i = 0; i < 3; i++)
+		{
+			if (Wt[i] > 0.02)
+			{
+				float2 At = frac(sin(float2(dot(Corner[i], float2(127.1, 311.7)), dot(Corner[i], float2(269.5, 183.3)))) * 43758.5453);
+				float4 Ci;
+				float3 Di;
+				Tap(Color, Detail, Smp, UV + At, Dx, Dy, Layer, Ci, Di);
+				// Where two meet, the one standing taller shows.
+				float B = Wt[i] * (0.15 + Ci.a);
+				C += B * Ci;
+				D += B * Di;
+				Sum += B;
+			}
+		}
+		C /= Sum;
+		D /= Sum;
+	}
+
+	// A layer laid flat: at its own size up close and, for those that have one,
+	// at a larger size from afar.
+	void Flat(Texture2DArray Color, Texture2DArray Detail, SamplerState Smp, float2 P, float2 Dx, float2 Dy, float Layer, float Tile, float Big, out float4 C, out float3 D)
+	{
+		float Far = Big > 1 ? smoothstep(Tile * 10, Tile * 36, Dist) : 0;
+		float4 C0 = 0, C1 = 0;
+		float3 D0 = 0, D1 = 0;
+		if (Far < 1)
+		{
+			Patch(Color, Detail, Smp, P / Tile, Dx / Tile, Dy / Tile, Layer, C0, D0);
+		}
+		if (Far > 0)
+		{
+			Big *= Tile;
+			Patch(Color, Detail, Smp, P / Big + 0.37, Dx / Big, Dy / Big, Layer, C1, D1);
+		}
+		C = lerp(C0, C1, Far);
+		D = lerp(D0, D1, Far);
+	}
+
+	// A layer wrapped onto a rock face from three sides, so that it does not
+	// stretch down a cliff. N: what to add to the surface normal.
+	void Faces(Texture2DArray Color, Texture2DArray Detail, SamplerState Smp, float3 Q, float3 Qx, float3 Qy, float3 Nrm, float Layer, out float4 C, out float3 N, out float R)
+	{
+		float3 B = pow(abs(Nrm), 4);
+		B = B / (B.x + B.y + B.z);
+		B *= step(0.03, B);
+		B = B / (B.x + B.y + B.z);
+		float2 S = float2(Nrm.x < 0 ? -1 : 1, Nrm.y < 0 ? -1 : 1);
+		float4 T;
+		float3 D;
+		C = 0;
+		N = 0;
+		R = 0;
+		if (B.x > 0)
+		{
+			Tap(Color, Detail, Smp, float2(S.x * Q.y, -Q.z), float2(S.x * Qx.y, -Qx.z), float2(S.x * Qy.y, -Qy.z), Layer, T, D);
+			C += B.x * T;
+			R += B.x * D.z;
+			N += B.x * float3(0, S.x * D.x, -D.y);
+		}
+		if (B.y > 0)
+		{
+			Tap(Color, Detail, Smp, float2(-S.y * Q.x, -Q.z), float2(-S.y * Qx.x, -Qx.z), float2(-S.y * Qy.x, -Qy.z), Layer, T, D);
+			C += B.y * T;
+			R += B.y * D.z;
+			N += B.y * float3(-S.y * D.x, 0, -D.y);
+		}
+		if (B.z > 0)
+		{
+			Tap(Color, Detail, Smp, Q.xy, Qx.xy, Qy.xy, Layer, T, D);
+			C += B.z * T;
+			R += B.z * D.z;
+			N += B.z * float3(D.x, D.y, 0);
+		}
+	}
+
+	// What the game paints at a point. It paints in 10 m cells: push the borders
+	// about, so that they do not show. But not what is drawn on the land.
+	void Paints(Texture2D Paint0, SamplerState Smp0, Texture2D Paint1, SamplerState Smp1, float2 P, float2 Origin, float Extent, out float4 A, out float4 B)
+	{
+		float2 Warp = float2(Noise(P / 900 + 3.1), Noise(P / 900 + 71.7)) - 0.5;
+		Warp += 0.4 * (float2(Noise(P / 260 + 11.3), Noise(P / 260 + 47.9)) - 0.5);
+		float2 UV = (P - Origin) / Extent;
+		float2 Warped = UV + Warp * 900 / Extent;
+		A = Paint0.SampleLevel(Smp0, Warped, 0);
+		B = Paint1.SampleLevel(Smp1, Warped, 0);
+		B.b = Paint1.SampleLevel(Smp1, UV, 0).b;
+	}
+
+	// How much of each cover lies at a point. W: grass, wild grass, forest floor,
+	// earth, sand, shingle, scree, mossy slabs, then cliff. They add up to one.
+	void Covers(float3 WorldPos, float3 Nrm, float4 PaintA, float4 PaintB, float Sea, out float W[9])
+	{
+		float2 P = WorldPos.xy;
+		float Slope = degrees(acos(clamp(Nrm.z, -1, 1)));
+		float Broad = Cloudy(P / 4200);
+		float Fine = Cloudy(P / 700 + 19.3);
+		float Above = WorldPos.z - Sea;
+		float Rock = PaintB.r;
+
+		// Bare rock where it is too steep for soil to hold. Ground the game paints
+		// as rock gives way sooner.
+		float CliffAt = lerp(42, 30, Rock) + (Broad - 0.5) * 10;
+		float Cliff = smoothstep(CliffAt - 5, CliffAt + 5, Slope + (Fine - 0.5) * 8);
+		// Under the cliffs, what has fallen off them.
+		float Loose = 0.7 * smoothstep(CliffAt - 16, CliffAt - 5, Slope + (Fine - 0.5) * 14);
+		// Rock the game paints on gentler ground: slabs breaking through the turf,
+		// more of them the steeper it is.
+		float Slabs = Rock * smoothstep(0.3, 0.6, 0.38 + 0.5 * smoothstep(6, 24, Slope) + (Fine - 0.5) * 1.8);
+
+		// Meadows turn rougher in patches and on hillsides.
+		float Rough = saturate(0.2 + 0.6 * smoothstep(0.38, 0.62, Broad + (Fine - 0.5) * 0.5) + 0.6 * smoothstep(10, 26, Slope));
+		// Sand is for beaches: the pale ground the game paints inland is trodden earth.
+		float Beach = 1 - smoothstep(300, 700, Above + (Broad - 0.5) * 300);
+		// Shingle under the water and at its edge.
+		float Shingle = 0.9 * (1 - smoothstep(-15, 12, Above + (Fine - 0.5) * 16));
+
+		// Here and there the turf is worn through to the earth.
+		float Bare = 0.75 * smoothstep(0.63, 0.71, 0.55 * Cloudy(P / 1300 + 77.1) + 0.3 * Noise(P / 210 + 5.5) + 0.15 * Noise(P / 60 + 8.1));
+
+		float Soil = (1 - Loose) * (1 - Shingle) * (1 - Cliff);
+		float Lush = PaintA.r * (1 - Rough), Wild = PaintA.g + PaintA.r * Rough + Rock - Slabs;
+		W[0] = Lush * (1 - Bare) * Soil;
+		W[1] = Wild * (1 - Bare) * Soil;
+		W[2] = PaintA.b * Soil;
+		W[3] = (PaintA.a + PaintB.b + PaintB.g * (1 - Beach) + (Lush + Wild) * Bare) * Soil;
+		W[4] = PaintB.g * Beach * Soil;
+		W[5] = Shingle * (1 - Cliff);
+		W[6] = Loose * (1 - Shingle) * (1 - Cliff);
+		W[7] = Slabs * Soil;
+		W[8] = Cliff;
+	}
+};
+)");
+
+	/** Base colour, normal and roughness of the ground. */
+	const TCHAR* GroundShader = TEXT(R"(
+FBW1Ground G;
+G.Dist = length(WorldPos - CamPos);
+
+#if USE_ANALYTIC_DERIVATIVES
+float3 Wx = Parameters.WorldPosition_DDX, Wy = Parameters.WorldPosition_DDY;
+#else
+float3 Wx = ddx(WorldPos), Wy = ddy(WorldPos);
+#endif
+float3 Nrm = normalize(VertexNormal);
+float2 P = WorldPos.xy;
+float4 PaintA, PaintB;
+G.Paints(Paint0, Paint0Sampler, Paint1, Paint1Sampler, P, float2(ORIGIN), EXTENT, PaintA, PaintB);
+
+float W[9];
+G.Covers(WorldPos, Nrm, PaintA, PaintB, SEA, W);
+float Chalk = PaintB.b * (1 - W[8]);
+
+static const float Tile[8] = { TILES };
+static const float Far[8] = { FARS };
+static const float3 Tint[10] = { TINTS };
+float4 C[9];
+float3 N[9];
+float R[9];
+for (int i = 0; i < 8; i++)
+{
+	C[i] = 0;
+	N[i] = 0;
+	R[i] = 0;
+	if (W[i] > 0.004)
+	{
+		float3 D;
+		G.Flat(ColorMaps, DetailMaps, ColorMapsSampler, P, Wx.xy, Wy.xy, i, Tile[i], Far[i], C[i], D);
+		C[i].rgb *= Tint[i];
+		N[i] = float3(D.xy, 0);
+		R[i] = D.z;
+	}
+}
+C[8] = 0;
+N[8] = 0;
+R[8] = 0;
+if (W[8] > 0.004)
+{
+	// The shape of the cliff from one layer, large; its grain from another, close up.
+	float4 Shape, Grain = float4(GRAINMEAN, GRAINMEAN, GRAINMEAN, 0.5);
+	float3 ShapeN, GrainN = 0;
+	float ShapeR, GrainR = 0.6;
+	G.Faces(ColorMaps, DetailMaps, ColorMapsSampler, WorldPos / SHAPETILE, Wx / SHAPETILE, Wy / SHAPETILE, Nrm, 9, Shape, ShapeN, ShapeR);
+	float Near = 1 - smoothstep(4000, 18000, G.Dist);
+	if (Near > 0)
+	{
+		G.Faces(ColorMaps, DetailMaps, ColorMapsSampler, WorldPos / GRAINTILE, Wx / GRAINTILE, Wy / GRAINTILE, Nrm, 8, Grain, GrainN, GrainR);
+	}
+	float GrainLight = dot(Grain.rgb, float3(0.3, 0.59, 0.11)) / GRAINMEAN;
+	// Rock lies in beds, tilted a little, some darker than others.
+	float Bed = WorldPos.z + dot(P, float2(0.32, 0.18)) + (G.Cloudy(P / 2500 + 31.9) - 0.5) * 1100;
+	float Strata = 0.6 * G.Noise(float2(Bed / 140, 3.7)) + 0.4 * G.Noise(float2(Bed / 43, 9.1));
+	C[8].rgb = Shape.rgb * Tint[9] * lerp(1, GrainLight, 0.8 * Near) * lerp(0.62, 1.18, Strata);
+	C[8].a = lerp(Shape.a, 0.65 * Shape.a + 0.35 * Grain.a, Near);
+	N[8] = ShapeN + GrainN * Near;
+	// Moss and turf take hold wherever the rock offers a level spot.
+	float Ledge = normalize(Nrm + N[8]).z + (G.Cloudy(P / 700 + 19.3) - 0.5) * 0.3;
+	float Moss = 0.85 * smoothstep(0.74, 0.9, Ledge);
+	C[8].rgb = lerp(C[8].rgb, float3(0.075, 0.088, 0.032) * (0.5 + Grain.a), Moss);
+	R[8] = lerp(ShapeR, GrainR, 0.5 * Near);
+}
+
+// Where covers meet, the one standing taller shows: grass between stones, not a fade.
+float Top = 0;
+for (int j = 0; j < 9; j++)
+{
+	W[j] = W[j] > 0.004 ? W[j] + C[j].a * saturate(W[j] * 4) : 0;
+	Top = max(Top, W[j]);
+}
+float Sum = 0;
+float3 Col = 0, Tilt = 0;
+float Rough = 0, Height = 0;
+for (int k = 0; k < 9; k++)
+{
+	float B = max(W[k] - (Top - 0.22), 0);
+	Sum += B;
+	Col += B * C[k].rgb;
+	Tilt += B * N[k];
+	Rough += B * R[k];
+	Height += B * C[k].a;
+}
+Sum = max(Sum, 1e-4);
+Col /= Sum;
+Tilt /= Sum;
+Rough /= Sum;
+Height /= Sum;
+
+// White drawings on the land.
+Col = lerp(Col, float3(0.74, 0.72, 0.66) * (0.7 + 0.5 * Height), Chalk);
+// No two meadows quite the same colour, and hollows darker than what stands proud.
+float Drift = G.Cloudy(P / 9000 + 7.7), Mottle = G.Cloudy(P / 1100 + 3.3), Clump = G.Noise(P / 230 + 9.9);
+Col *= lerp(0.84, 1.14, Drift) * lerp(0.78, 1.2, Mottle) * lerp(0.93, 1.06, Clump) * lerp(0.70, 1.08, Height);
+// Wet at the waterline.
+float Wet = 1 - smoothstep(-5, 18, WorldPos.z - SEA + (G.Cloudy(P / 700 + 19.3) - 0.5) * 16);
+Col *= lerp(1, 0.7, Wet);
+Rough = lerp(Rough, 0.35, 0.7 * Wet);
+
+Normal = normalize(Nrm + Tilt * 1.0);
+Roughness = Rough;
+return Col;
+)");
+
+	/** One corner of a triangle. */
+	struct FCorner
+	{
+		FVector3f Position;
+		FVector3f Normal;
+		FVector2f UV;
+	};
+
+	/** A static mesh from loose triangles, three corners each. */
+	UStaticMesh* MakeMesh(const FString& PackagePath, const FString& Name, const TArray<FCorner>& Corners, UMaterialInterface* Material, bool bNanite)
+	{
+		FMeshDescription MD;
+		FStaticMeshAttributes Attrs(MD);
+		Attrs.Register();
+		TVertexAttributesRef<FVector3f> Positions = Attrs.GetVertexPositions();
+		TVertexInstanceAttributesRef<FVector3f> Normals = Attrs.GetVertexInstanceNormals();
+		TVertexInstanceAttributesRef<FVector2f> UVs = Attrs.GetVertexInstanceUVs();
+		UVs.SetNumChannels(1);
+		const FPolygonGroupID Group = MD.CreatePolygonGroup();
+		Attrs.GetPolygonGroupMaterialSlotNames()[Group] = TEXT("Slot0");
+		for (int32 i = 0; i + 2 < Corners.Num(); i += 3)
+		{
+			FVertexInstanceID Ids[3];
+			for (int32 K = 0; K < 3; ++K)
+			{
+				const FVertexID Vid = MD.CreateVertex();
+				Positions[Vid] = Corners[i + K].Position;
+				Ids[K] = MD.CreateVertexInstance(Vid);
+				Normals[Ids[K]] = Corners[i + K].Normal;
+				UVs.Set(Ids[K], 0, Corners[i + K].UV);
+			}
+			MD.CreateTriangle(Group, { Ids[0], Ids[1], Ids[2] });
+		}
+		UStaticMesh* SM = NewAsset<UStaticMesh>(PackagePath, Name);
+		SM->GetStaticMaterials().Add(FStaticMaterial(Material, TEXT("Slot0"), TEXT("Slot0")));
+		FStaticMeshSourceModel& Src = SM->AddSourceModel();
+		Src.BuildSettings.bRecomputeNormals = false;
+		Src.BuildSettings.bRecomputeTangents = true;
+		Src.BuildSettings.bGenerateLightmapUVs = false;
+		SM->CreateMeshDescription(0, MoveTemp(MD));
+		SM->CommitMeshDescription(0);
+		FMeshNaniteSettings Nanite = SM->GetNaniteSettings();
+		Nanite.bEnabled = bNanite;
+		SM->SetNaniteSettings(Nanite);
+		SM->Build(/*bInSilent=*/true);
+		SM->PostEditChange();
+		Save(SM);
+		return SM;
+	}
+
+	/**
+	 * A tuft of grass: blades as triangles, leaning out from the middle. The
+	 * texture coordinate runs from 0 at the root of a blade to 1 at its tip, and
+	 * across from one blade to the next.
+	 */
+	UStaticMesh* MakeTuft(const FString& PackagePath, UMaterialInterface* Material)
+	{
+		FRandomStream Rand(7);
+		TArray<FCorner> Corners;
+		const int32 Blades = 26, Segments = 3;
+		for (int32 B = 0; B < Blades; ++B)
+		{
+			const float Angle = Rand.FRandRange(0.f, UE_TWO_PI);
+			const FVector3f Out(FMath::Cos(Angle), FMath::Sin(Angle), 0.f);
+			const FVector3f Foot = Out * Rand.FRandRange(0.f, 16.f);
+			const float Turn = Angle + Rand.FRandRange(-1.2f, 1.2f);
+			const FVector3f Lean(FMath::Cos(Turn), FMath::Sin(Turn), 0.f);
+			const FVector3f Across = FVector3f(-Lean.Y, Lean.X, 0.f) * Rand.FRandRange(1.6f, 2.8f);
+			const float Height = Rand.FRandRange(28.f, 62.f), Droop = Rand.FRandRange(0.2f, 0.75f);
+			// Lit as the ground is, mostly: blade normals would only make noise.
+			const FVector3f Normal = (FVector3f(0.f, 0.f, 1.f) + Lean * 0.35f).GetSafeNormal();
+			const float U = float(B) / Blades;
+			auto At = [&](int32 Level, float Side)
+			{
+				const float T = float(Level) / Segments;
+				const FVector3f Spine = Foot + FVector3f(0.f, 0.f, Height * T * (1.f - 0.3f * Droop * T)) + Lean * (Height * Droop * T * T);
+				return FCorner{ Spine + Across * (Side * (1.f - T)), Normal, FVector2f(U, T) };
+			};
+			for (int32 L = 0; L < Segments; ++L)
+			{
+				Corners.Append({ At(L, -1.f), At(L, 1.f), At(L + 1, 1.f) });
+				if (L + 1 < Segments)
+				{
+					Corners.Append({ At(L, -1.f), At(L + 1, 1.f), At(L + 1, -1.f) });
+				}
+			}
+		}
+		return MakeMesh(PackagePath, TEXT("SM_Tuft"), Corners, Material, false);
+	}
+
+	/**
+	 * A boulder: a ball cut flat by planes at random, about a metre across, with a
+	 * third of it below the origin, to sit in the ground.
+	 */
+	UStaticMesh* MakeBoulder(const FString& PackagePath, int32 Seed, UMaterialInterface* Material)
+	{
+		FRandomStream Rand(Seed);
+		// A ball of triangles: an icosahedron, each face split in four a few times.
+		const float G = (1.f + FMath::Sqrt(5.f)) / 2.f;
+		TArray<FVector3f> Points = {
+			{ -1, G, 0 }, { 1, G, 0 }, { -1, -G, 0 }, { 1, -G, 0 }, { 0, -1, G }, { 0, 1, G },
+			{ 0, -1, -G }, { 0, 1, -G }, { G, 0, -1 }, { G, 0, 1 }, { -G, 0, -1 }, { -G, 0, 1 } };
+		TArray<FIntVector> Faces = {
+			{ 0, 11, 5 }, { 0, 5, 1 }, { 0, 1, 7 }, { 0, 7, 10 }, { 0, 10, 11 }, { 1, 5, 9 }, { 5, 11, 4 }, { 11, 10, 2 }, { 10, 7, 6 }, { 7, 1, 8 },
+			{ 3, 9, 4 }, { 3, 4, 2 }, { 3, 2, 6 }, { 3, 6, 8 }, { 3, 8, 9 }, { 4, 9, 5 }, { 2, 4, 11 }, { 6, 2, 10 }, { 8, 6, 7 }, { 9, 8, 1 } };
+		for (int32 Pass = 0; Pass < 3; ++Pass)
+		{
+			TMap<uint64, int32> Middles;
+			auto Middle = [&](int32 A, int32 B)
+			{
+				const uint64 Key = (uint64(FMath::Min(A, B)) << 32) | uint64(FMath::Max(A, B));
+				if (const int32* Found = Middles.Find(Key))
+				{
+					return *Found;
+				}
+				return Middles.Add(Key, Points.Add((Points[A] + Points[B]) * 0.5f));
+			};
+			TArray<FIntVector> Split;
+			for (const FIntVector& F : Faces)
+			{
+				const int32 A = Middle(F.X, F.Y), B = Middle(F.Y, F.Z), C = Middle(F.Z, F.X);
+				Split.Append({ { F.X, A, C }, { F.Y, B, A }, { F.Z, C, B }, { A, B, C } });
+			}
+			Faces = MoveTemp(Split);
+		}
+		struct FCut { FVector3f Normal; float Distance; };
+		TArray<FCut> Cuts;
+		for (int32 i = 0; i < 16; ++i)
+		{
+			Cuts.Add({ FVector3f(Rand.GetUnitVector()), Rand.FRandRange(0.7f, 1.f) });
+		}
+		const FVector3f Shape(Rand.FRandRange(0.8f, 1.2f), Rand.FRandRange(0.8f, 1.2f), Rand.FRandRange(0.55f, 0.8f));
+		for (FVector3f& P : Points)
+		{
+			const FVector3f Dir = P.GetSafeNormal();
+			float Reach = 1.1f;
+			for (const FCut& Cut : Cuts)
+			{
+				const float Facing = Dir | Cut.Normal;
+				if (Facing > 0.05f)
+				{
+					Reach = FMath::Min(Reach, Cut.Distance / Facing);
+				}
+			}
+			P = Dir * (Reach * 50.f) * Shape + FVector3f(0.f, 0.f, 12.f);
+		}
+		TArray<FCorner> Corners;
+		for (const FIntVector& F : Faces)
+		{
+			const FVector3f A = Points[F.X], B = Points[F.Y], C = Points[F.Z];
+			// Unreal's triangles wind the other way from the ball's.
+			const FVector3f Normal = ((B - A) ^ (C - A)).GetSafeNormal();
+			Corners.Append({ { A, Normal, FVector2f::ZeroVector }, { C, Normal, FVector2f::ZeroVector }, { B, Normal, FVector2f::ZeroVector } });
+		}
+		return MakeMesh(PackagePath, FString::Printf(TEXT("SM_Boulder%d"), Seed), Corners, Material, true);
+	}
+
+	/** Grass blades: darker at the root, and no two tufts quite the same green. */
+	UMaterial* MakeTuftMaterial(const FString& PackagePath)
+	{
+		UMaterial* M = NewAsset<UMaterial>(PackagePath, TEXT("M_Tuft"));
+		M->TwoSided = true;
+		M->bUsedWithInstancedStaticMeshes = true;
+		M->SetShadingModel(MSM_TwoSidedFoliage);
+		// Lit from above whichever side of a blade shows, as the ground under it is.
+		M->bTangentSpaceNormal = false;
+		auto* Up = Expr<UMaterialExpressionConstant3Vector>(M, -400, -150);
+		Up->Constant = FLinearColor(0.f, 0.f, 1.f);
+		UMaterialEditingLibrary::ConnectMaterialProperty(Up, TEXT(""), MP_Normal);
+		auto* WorldPos = Expr<UMaterialExpressionWorldPosition>(M, -900, 0);
+		auto* UV = Expr<UMaterialExpressionTextureCoordinate>(M, -900, 150);
+		auto* Random = Expr<UMaterialExpressionPerInstanceRandom>(M, -900, 300);
+		auto* Time = Expr<UMaterialExpressionTime>(M, -900, 450);
+		// The ground's own drift of colour, so that the tufts belong to their meadow.
+		auto* Colour = Custom(M, -400, 0, FString(GroundShaderCommon) + TEXT(R"(
+FBW1Ground G;
+G.Dist = 0;
+float2 P = WorldPos.xy;
+float3 Blade = lerp(float3(0.026, 0.036, 0.010), float3(0.105, 0.125, 0.034), UV.y * UV.y);
+Blade = lerp(Blade, Blade * float3(1.5, 1.2, 0.9), saturate(Random * 1.6 - 0.9) * UV.y);
+Blade *= lerp(0.8, 1.2, frac(Random * 7.3 + UV.x * 3.1));
+return Blade * lerp(0.84, 1.14, G.Cloudy(P / 9000 + 7.7)) * lerp(0.78, 1.2, G.Cloudy(P / 1100 + 3.3));
+)"), CMOT_Float3, { TEXT("WorldPos"), TEXT("UV"), TEXT("Random") });
+		Colour->Inputs[0].Input.Connect(0, WorldPos);
+		Colour->Inputs[1].Input.Connect(0, UV);
+		Colour->Inputs[2].Input.Connect(0, Random);
+		UMaterialEditingLibrary::ConnectMaterialProperty(Colour, TEXT(""), MP_BaseColor);
+		auto* Through = Expr<UMaterialExpressionMultiply>(M, -100, 150);
+		Through->A.Connect(0, Colour);
+		Through->ConstB = 0.6f;
+		UMaterialEditingLibrary::ConnectMaterialProperty(Through, TEXT(""), MP_SubsurfaceColor);
+		auto* Rough = Expr<UMaterialExpressionConstant>(M, -400, 300);
+		Rough->R = 0.75f;
+		UMaterialEditingLibrary::ConnectMaterialProperty(Rough, TEXT(""), MP_Roughness);
+		auto* Specular = Expr<UMaterialExpressionConstant>(M, -400, 400);
+		Specular->R = 0.2f;
+		UMaterialEditingLibrary::ConnectMaterialProperty(Specular, TEXT(""), MP_Specular);
+		// A breeze: the tips sway, the roots stay put.
+		auto* Sway = Custom(M, -400, 550, TEXT(R"(
+float Phase = Time * 1.6 + WorldPos.x * 0.011 + WorldPos.y * 0.014;
+float Bend = UV.y * UV.y * 2.5;
+return float3(sin(Phase) + 0.4 * sin(Phase * 2.7 + 1.3), cos(Phase * 0.8) + 0.4 * sin(Phase * 3.1), 0) * Bend;
+)"), CMOT_Float3, { TEXT("WorldPos"), TEXT("UV"), TEXT("Time") });
+		Sway->Inputs[0].Input.Connect(0, WorldPos);
+		Sway->Inputs[1].Input.Connect(0, UV);
+		Sway->Inputs[2].Input.Connect(0, Time);
+		UMaterialEditingLibrary::ConnectMaterialProperty(Sway, TEXT(""), MP_WorldPositionOffset);
+		UMaterialEditingLibrary::RecompileMaterial(M);
+		Save(M);
+		return M;
+	}
+
+	/** Boulders: the rock of the cliffs, wrapped on from three sides, mossy on top. */
+	UMaterial* MakeBoulderMaterial(const FString& PackagePath, const FGround& Ground)
+	{
+		UMaterial* M = NewAsset<UMaterial>(PackagePath, TEXT("M_Boulder"));
+		M->bUsedWithInstancedStaticMeshes = true;
+		M->bUsedWithNanite = true;
+		M->bTangentSpaceNormal = false;
+		auto* WorldPos = Expr<UMaterialExpressionWorldPosition>(M, -900, -200);
+		auto* VertexNormal = Expr<UMaterialExpressionVertexNormalWS>(M, -900, -100);
+		auto* ColorMaps = Expr<UMaterialExpressionTextureObjectParameter>(M, -900, 100);
+		ColorMaps->ParameterName = TEXT("GroundColor");
+		ColorMaps->Texture = Ground.Color;
+		ColorMaps->SamplerType = SAMPLERTYPE_Color;
+		auto* DetailMaps = Expr<UMaterialExpressionTextureObjectParameter>(M, -900, 300);
+		DetailMaps->ParameterName = TEXT("GroundDetail");
+		DetailMaps->Texture = Ground.Detail;
+		DetailMaps->SamplerType = SAMPLERTYPE_LinearColor;
+		FString Code = FString(GroundShaderCommon) + TEXT(R"(
+FBW1Ground G;
+G.Dist = 0;
+#if USE_ANALYTIC_DERIVATIVES
+float3 Wx = Parameters.WorldPosition_DDX, Wy = Parameters.WorldPosition_DDY;
+#else
+float3 Wx = ddx(WorldPos), Wy = ddy(WorldPos);
+#endif
+float3 Nrm = normalize(VertexNormal);
+float4 Shape, Grain;
+float3 ShapeN, GrainN;
+float ShapeR, GrainR;
+G.Faces(ColorMaps, DetailMaps, ColorMapsSampler, WorldPos / 800 + 0.31, Wx / 800, Wy / 800, Nrm, 9, Shape, ShapeN, ShapeR);
+G.Faces(ColorMaps, DetailMaps, ColorMapsSampler, WorldPos / 240, Wx / 240, Wy / 240, Nrm, 8, Grain, GrainN, GrainR);
+float3 Col = Shape.rgb * float3(TINT) * lerp(1, dot(Grain.rgb, float3(0.3, 0.59, 0.11)) / GRAINMEAN, 0.7);
+Normal = normalize(Nrm + 0.7 * ShapeN + GrainN);
+float Moss = 0.8 * smoothstep(0.6, 0.9, Normal.z + (G.Cloudy(WorldPos.xy / 300 + 19.3) - 0.5) * 0.5);
+Col = lerp(Col, float3(0.075, 0.088, 0.032) * (0.5 + Grain.a), Moss);
+Roughness = lerp(ShapeR, GrainR, 0.5);
+return Col * lerp(0.75, 1.1, Grain.a);
+)");
+		const FLinearColor Tint = GroundLayers[CliffShape].Tint;
+		Code.ReplaceInline(TEXT("TINT"), *FString::Printf(TEXT("%.3f, %.3f, %.3f"), Tint.R, Tint.G, Tint.B), ESearchCase::CaseSensitive);
+		Code.ReplaceInline(TEXT("GRAINMEAN"), *FString::Printf(TEXT("%.4f"), CliffDetailBrightness), ESearchCase::CaseSensitive);
+		auto* Surface = Custom(M, -350, 0, Code, CMOT_Float3, { TEXT("WorldPos"), TEXT("VertexNormal"), TEXT("ColorMaps"), TEXT("DetailMaps") });
+		UMaterialExpression* const Inputs[] = { WorldPos, VertexNormal, ColorMaps, DetailMaps };
+		for (int32 i = 0; i < UE_ARRAY_COUNT(Inputs); ++i)
+		{
+			Surface->Inputs[i].Input.Connect(0, Inputs[i]);
+		}
+		Surface->AdditionalOutputs.Add({ TEXT("Normal"), CMOT_Float3 });
+		Surface->AdditionalOutputs.Add({ TEXT("Roughness"), CMOT_Float1 });
+		Surface->RebuildOutputs();
+		UMaterialEditingLibrary::ConnectMaterialProperty(Surface, TEXT(""), MP_BaseColor);
+		UMaterialEditingLibrary::ConnectMaterialProperty(Surface, TEXT("Normal"), MP_Normal);
+		UMaterialEditingLibrary::ConnectMaterialProperty(Surface, TEXT("Roughness"), MP_Roughness);
+		UMaterialEditingLibrary::RecompileMaterial(M);
+		Save(M);
+		return M;
+	}
+
+	/** What the landscape scatters over itself, and where the terrain material says how much. */
+	struct FScatter
+	{
+		ULandscapeGrassType* Tufts = nullptr;
+		ULandscapeGrassType* Stones = nullptr;
+	};
+
+	FScatter MakeScatter(const FString& PackagePath, const FGround& Ground)
+	{
+		UStaticMesh* Tuft = MakeTuft(PackagePath, MakeTuftMaterial(PackagePath));
+		UMaterial* Rock = MakeBoulderMaterial(PackagePath, Ground);
+
+		FScatter Scatter;
+		Scatter.Tufts = NewAsset<ULandscapeGrassType>(PackagePath, TEXT("GT_Tufts"));
+		{
+			FGrassVariety& V = Scatter.Tufts->GrassVarieties.AddDefaulted_GetRef();
+			V.GrassMesh = Tuft;
+			// Per 10 m by 10 m. Tufts are for close up: from afar the ground's own grass does.
+			V.GrassDensity = FPerPlatformFloat(450.f);
+			V.GrassDensityQuality.Default = 450.f;
+			V.bUseGrid = true;
+			V.PlacementJitter = 1.f;
+			V.StartCullDistance = FPerPlatformInt(3000);
+			V.StartCullDistanceQuality.Default = 3000;
+			V.EndCullDistance = FPerPlatformInt(4200);
+			V.EndCullDistanceQuality.Default = 4200;
+			V.Scaling = EGrassScaling::Uniform;
+			V.ScaleX = FFloatInterval(0.7f, 1.7f);
+			V.RandomRotation = true;
+			V.AlignToSurface = true;
+			V.bUseLandscapeLightmap = false;
+			V.bCastDynamicShadow = false;
+			V.bCastContactShadow = false;
+			V.bAffectDistanceFieldLighting = false;
+		}
+		Scatter.Tufts->PostEditChange();
+		Save(Scatter.Tufts);
+
+		Scatter.Stones = NewAsset<ULandscapeGrassType>(PackagePath, TEXT("GT_Stones"));
+		for (int32 Seed = 1; Seed <= 3; ++Seed)
+		{
+			FGrassVariety& V = Scatter.Stones->GrassVarieties.AddDefaulted_GetRef();
+			V.GrassMesh = MakeBoulder(PackagePath, Seed, Rock);
+			// Many small stones and, with the third shape, a few big ones.
+			const bool bBig = Seed == 3;
+			V.GrassDensity = FPerPlatformFloat(bBig ? 0.8f : 10.f);
+			V.GrassDensityQuality.Default = V.GrassDensity.Default;
+			V.bUseGrid = true;
+			V.PlacementJitter = 1.f;
+			V.StartCullDistance = FPerPlatformInt(bBig ? 80000 : 40000);
+			V.StartCullDistanceQuality.Default = V.StartCullDistance.Default;
+			V.EndCullDistance = FPerPlatformInt(bBig ? 100000 : 50000);
+			V.EndCullDistanceQuality.Default = V.EndCullDistance.Default;
+			V.Scaling = EGrassScaling::Uniform;
+			V.ScaleX = bBig ? FFloatInterval(1.6f, 4.f) : FFloatInterval(0.35f, 1.5f);
+			V.RandomRotation = true;
+			V.AlignToSurface = true;
+			V.bUseLandscapeLightmap = false;
+			V.bCastDynamicShadow = true;
+		}
+		Scatter.Stones->PostEditChange();
+		Save(Scatter.Stones);
+		return Scatter;
+	}
+
+	/**
+	 * How thickly the scatter lies: tufts, then stones. The pass that draws this
+	 * has no world position to go by, so the place comes from the landscape's own
+	 * coordinates, and its height and slope from the height texture.
+	 */
+	const TCHAR* ScatterShader = TEXT(R"(
+FBW1Ground G;
+G.Dist = 0;
+float2 At = (LandUV * (SIZE - 1) + 0.5) / SIZE;
+float2 Texel = float2(1.0 / SIZE, 0);
+float East = Heights.SampleLevel(HeightsSampler, At + Texel.xy, 0).r - Heights.SampleLevel(HeightsSampler, At - Texel.xy, 0).r;
+float North = Heights.SampleLevel(HeightsSampler, At + Texel.yx, 0).r - Heights.SampleLevel(HeightsSampler, At - Texel.yx, 0).r;
+float3 Nrm = normalize(float3(-East, -North, 2 * SPACING));
+float3 Pos = float3(float2(ORIGIN) + LandUV * EXTENT, Heights.SampleLevel(HeightsSampler, At, 0).r);
+float4 PaintA, PaintB;
+G.Paints(Paint0, Paint0Sampler, Paint1, Paint1Sampler, Pos.xy, float2(ORIGIN), EXTENT, PaintA, PaintB);
+float W[9];
+G.Covers(Pos, Nrm, PaintA, PaintB, SEA, W);
+float Above = Pos.z - SEA;
+float Tufts = (W[0] + W[1] + 0.3 * W[2]) * (1 - PaintB.b) * smoothstep(5, 40, Above);
+// Stones lie where they can come to rest, and few of them out in the water.
+float Slope = degrees(acos(Nrm.z));
+float Stones = W[6] + 0.5 * W[7] + 0.1 * W[5] + 0.03 * (W[0] + W[1] + W[2] + W[3]);
+Stones *= smoothstep(-70, -10, Above) * (1 - smoothstep(26, 36, Slope));
+return saturate(float2(Tufts, Stones));
+)");
+
+	/**
+	 * Landscape material: ground covers painted by the game's own land textures and
+	 * by the lie of the land, each drawn with a generated material.
+	 */
+	UMaterial* MakeTerrainMaterial(const FString& PackagePath, const FGround& Ground, UTexture2D* Paint0, UTexture2D* Paint1, const FHeights& Heights, const FLandFrame& Frame, const FScatter& Scatter)
 	{
 		UMaterial* M = NewAsset<UMaterial>(PackagePath, TEXT("M_Terrain"));
 		M->bUsedWithNanite = true;
+		M->bTangentSpaceNormal = false;
 
-		auto* MacroUV = Expr<UMaterialExpressionLandscapeLayerCoords>(M, -1400, -400);
-		MacroUV->MappingScale = LandscapeQuads;
-		auto* Macro = Expr<UMaterialExpressionTextureSampleParameter2D>(M, -1100, -400);
-		Macro->ParameterName = TEXT("MacroAlbedo");
-		Macro->Texture = Albedo;
-		Macro->Coordinates.Connect(0, MacroUV);
-
-		auto* DetailUV = Expr<UMaterialExpressionLandscapeLayerCoords>(M, -1400, 200);
-		DetailUV->MappingScale = 3.0f;
-		auto* Blend = Expr<UMaterialExpressionLandscapeLayerBlend>(M, -700, 200);
-		int32 Y = 0;
-		for (const TPair<FName, UTexture2D*>& L : Layers)
+		auto* WorldPos = Expr<UMaterialExpressionWorldPosition>(M, -900, -200);
+		auto* VertexNormal = Expr<UMaterialExpressionVertexNormalWS>(M, -900, -100);
+		auto* CamPos = Expr<UMaterialExpressionCameraPositionWS>(M, -900, 0);
+		auto Texture = [M](const TCHAR* Name, UTexture* Tex, EMaterialSamplerType Type, int32 Y)
 		{
-			auto* T = Expr<UMaterialExpressionTextureSampleParameter2D>(M, -1100, 200 + Y);
-			T->ParameterName = *FString::Printf(TEXT("Detail_%s"), *L.Key.ToString());
-			T->Texture = L.Value;
-			T->Coordinates.Connect(0, DetailUV);
-			FLayerBlendInput& In = Blend->Layers.AddDefaulted_GetRef();
-			In.LayerName = L.Key;
-			In.BlendType = LB_WeightBlend;
-			In.PreviewWeight = Y == 0 ? 1.f : 0.f;
-			In.LayerInput.Connect(0, T);
-			Y += 250;
-		}
+			auto* T = Expr<UMaterialExpressionTextureObjectParameter>(M, -900, Y);
+			T->ParameterName = Name;
+			T->Texture = Tex;
+			T->SamplerType = Type;
+			return T;
+		};
+		auto* PaintA = Texture(TEXT("Paint0"), Paint0, SAMPLERTYPE_LinearColor, 100);
+		auto* PaintB = Texture(TEXT("Paint1"), Paint1, SAMPLERTYPE_LinearColor, 300);
+		auto* ColorMaps = Texture(TEXT("GroundColor"), Ground.Color, SAMPLERTYPE_Color, 500);
+		auto* DetailMaps = Texture(TEXT("GroundDetail"), Ground.Detail, SAMPLERTYPE_LinearColor, 700);
 
-		auto* Strength = Expr<UMaterialExpressionScalarParameter>(M, -700, -150);
-		Strength->ParameterName = TEXT("DetailStrength");
-		Strength->DefaultValue = 1.0f;
-		auto* Depth = Expr<UMaterialExpressionPixelDepth>(M, -700, -50);
-		// Detail is relative: divide by its own luminance average so the macro map
-		// keeps the island's colours, and fade it out with distance to avoid tiling.
-		auto* Combine = Custom(M, -350, -200,
-			TEXT("float l = max(dot(Detail, float3(0.3, 0.59, 0.11)), 1e-3);\n")
-			TEXT("float3 d = Detail / (0.6 * l + 0.4 * 0.18);\n")
-			TEXT("float fade = saturate(1 - Depth / 8000.0);\n")
-			TEXT("return Macro * lerp(1.0, d, Strength * fade);"),
-			CMOT_Float3, { TEXT("Macro"), TEXT("Detail"), TEXT("Strength"), TEXT("Depth") });
-		Combine->Inputs[0].Input.Connect(0, Macro);
-		Combine->Inputs[1].Input.Connect(0, Blend);
-		Combine->Inputs[2].Input.Connect(0, Strength);
-		Combine->Inputs[3].Input.Connect(0, Depth);
-		UMaterialEditingLibrary::ConnectMaterialProperty(Combine, TEXT(""), MP_BaseColor);
-		auto* Rough = Expr<UMaterialExpressionConstant>(M, -350, 100);
-		Rough->R = 0.9f;
-		UMaterialEditingLibrary::ConnectMaterialProperty(Rough, TEXT(""), MP_Roughness);
+		FString Tiles, Fars, Tints;
+		for (int32 i = 0; i < UE_ARRAY_COUNT(GroundLayers); ++i)
+		{
+			const FGroundLayer& L = GroundLayers[i];
+			if (i < FlatLayers)
+			{
+				Tiles += FString::Printf(TEXT("%s%.1f"), i ? TEXT(", ") : TEXT(""), L.Tile);
+				Fars += FString::Printf(TEXT("%s%.2f"), i ? TEXT(", ") : TEXT(""), L.Far);
+			}
+			Tints += FString::Printf(TEXT("%sfloat3(%.3f, %.3f, %.3f)"), i ? TEXT(", ") : TEXT(""), L.Tint.R, L.Tint.G, L.Tint.B);
+		}
+		auto Framed = [&Frame, &Heights](FString Code)
+		{
+			Code.ReplaceInline(TEXT("SIZE"), *FString::Printf(TEXT("%d.0"), Heights.Size), ESearchCase::CaseSensitive);
+			Code.ReplaceInline(TEXT("SPACING"), *FString::Printf(TEXT("%.2f"), Heights.Spacing), ESearchCase::CaseSensitive);
+			Code.ReplaceInline(TEXT("ORIGIN"), *FString::Printf(TEXT("%.1f, %.1f"), Frame.Origin.X, Frame.Origin.Y), ESearchCase::CaseSensitive);
+			Code.ReplaceInline(TEXT("EXTENT"), *FString::Printf(TEXT("%.1f"), Frame.Extent), ESearchCase::CaseSensitive);
+			Code.ReplaceInline(TEXT("SEA"), *FString::Printf(TEXT("%.2f"), Frame.SeaLevel), ESearchCase::CaseSensitive);
+			return Code;
+		};
+		FString Code = Framed(FString(GroundShaderCommon) + GroundShader);
+		Code.ReplaceInline(TEXT("TILES"), *Tiles, ESearchCase::CaseSensitive);
+		Code.ReplaceInline(TEXT("FARS"), *Fars, ESearchCase::CaseSensitive);
+		Code.ReplaceInline(TEXT("TINTS"), *Tints, ESearchCase::CaseSensitive);
+		Code.ReplaceInline(TEXT("SHAPETILE"), *FString::Printf(TEXT("%.1f"), GroundLayers[CliffShape].Tile), ESearchCase::CaseSensitive);
+		Code.ReplaceInline(TEXT("GRAINTILE"), *FString::Printf(TEXT("%.1f"), GroundLayers[CliffDetail].Tile), ESearchCase::CaseSensitive);
+		Code.ReplaceInline(TEXT("GRAINMEAN"), *FString::Printf(TEXT("%.4f"), CliffDetailBrightness), ESearchCase::CaseSensitive);
+
+		auto* Surface = Custom(M, -350, 0, Code, CMOT_Float3,
+			{ TEXT("WorldPos"), TEXT("VertexNormal"), TEXT("CamPos"), TEXT("Paint0"), TEXT("Paint1"), TEXT("ColorMaps"), TEXT("DetailMaps") });
+		UMaterialExpression* const Inputs[] = { WorldPos, VertexNormal, CamPos, PaintA, PaintB, ColorMaps, DetailMaps };
+		for (int32 i = 0; i < UE_ARRAY_COUNT(Inputs); ++i)
+		{
+			Surface->Inputs[i].Input.Connect(0, Inputs[i]);
+		}
+		Surface->AdditionalOutputs.Add({ TEXT("Normal"), CMOT_Float3 });
+		Surface->AdditionalOutputs.Add({ TEXT("Roughness"), CMOT_Float1 });
+		Surface->RebuildOutputs();
+		UMaterialEditingLibrary::ConnectMaterialProperty(Surface, TEXT(""), MP_BaseColor);
+		UMaterialEditingLibrary::ConnectMaterialProperty(Surface, TEXT("Normal"), MP_Normal);
+		UMaterialEditingLibrary::ConnectMaterialProperty(Surface, TEXT("Roughness"), MP_Roughness);
+		auto* Specular = Expr<UMaterialExpressionConstant>(M, -350, 400);
+		Specular->R = 0.3f;
+		UMaterialEditingLibrary::ConnectMaterialProperty(Specular, TEXT(""), MP_Specular);
+
+		// What grows and lies on the ground.
+		auto* LandUV = Expr<UMaterialExpressionLandscapeLayerCoords>(M, -900, 900);
+		LandUV->MappingScale = float(Heights.Size - 1);
+		auto* HeightMap = Texture(TEXT("Heights"), Heights.Texture, SAMPLERTYPE_LinearGrayscale, 1000);
+		auto* Density = Custom(M, -350, 700, Framed(FString(GroundShaderCommon) + ScatterShader), CMOT_Float2,
+			{ TEXT("LandUV"), TEXT("Heights"), TEXT("Paint0"), TEXT("Paint1") });
+		UMaterialExpression* const DensityInputs[] = { LandUV, HeightMap, PaintA, PaintB };
+		for (int32 i = 0; i < UE_ARRAY_COUNT(DensityInputs); ++i)
+		{
+			Density->Inputs[i].Input.Connect(0, DensityInputs[i]);
+		}
+		auto* Grass = Expr<UMaterialExpressionLandscapeGrassOutput>(M, 100, 700);
+		Grass->GrassTypes.Reset();
+		ULandscapeGrassType* const Types[] = { Scatter.Tufts, Scatter.Stones };
+		for (int32 i = 0; i < UE_ARRAY_COUNT(Types); ++i)
+		{
+			auto* Mask = Expr<UMaterialExpressionComponentMask>(M, -100, 700 + i * 100);
+			Mask->R = i == 0;
+			Mask->G = i == 1;
+			Mask->B = Mask->A = false;
+			Mask->Input.Connect(0, Density);
+			FGrassInput& In = Grass->GrassTypes.Add_GetRef(FGrassInput(Types[i]->GetFName()));
+			In.GrassType = Types[i];
+			In.Input.Connect(0, Mask);
+		}
 		UMaterialEditingLibrary::RecompileMaterial(M);
 		Save(M);
 		return M;
@@ -726,46 +1579,21 @@ int32 UBW1ImportCommandlet::Main(const FString& Params)
 {
 	using namespace BW1Import;
 
+	// The landscape merges its layers through a view whose scene may be gone, and
+	// the engine's fog setup reads that scene unless volumetric fog is off.
+	if (IConsoleVariable* Fog = IConsoleManager::Get().FindConsoleVariable(TEXT("r.VolumetricFog")))
+	{
+		Fog->Set(0, ECVF_SetByCode);
+	}
+
 	FString ExportDir = FPaths::ConvertRelativePathToFull(FPaths::ProjectDir(), TEXT("../../local/export"));
 	FParse::Value(*Params, TEXT("Export="), ExportDir);
 	FString LandName = TEXT("land1");
 	FParse::Value(*Params, TEXT("Land="), LandName);
+	FString TerrainDir = FPaths::ConvertRelativePathToFull(FPaths::ProjectDir(), TEXT("../../assets/terrain"));
+	FParse::Value(*Params, TEXT("Terrain="), TerrainDir);
 	const bool bSkipMeshes = FParse::Param(*Params, TEXT("SkipMeshes"));
-
-	FImporter Imp;
-	Imp.ExportDir = ExportDir;
-	Imp.Masters[int32(EObjectBlend::Opaque)] = MakeObjectMaterial(TEXT("M_Object"), EObjectBlend::Opaque);
-	Imp.Masters[int32(EObjectBlend::Masked)] = MakeObjectMaterial(TEXT("M_ObjectMasked"), EObjectBlend::Masked);
-	Imp.Masters[int32(EObjectBlend::Translucent)] = MakeObjectMaterial(TEXT("M_ObjectTranslucent"), EObjectBlend::Translucent);
-	Imp.Masters[int32(EObjectBlend::Additive)] = MakeObjectMaterial(TEXT("M_ObjectAdditive"), EObjectBlend::Additive);
-	UMaterial* Water = MakeWaterMaterial();
-	MakeMoteMaterial();
-	MakeBeamMaterial();
-
-	// Meshes.
-	TArray<UStaticMesh*> Meshes;
-	if (!bSkipMeshes)
-	{
-		const TSharedPtr<FJsonValue> MeshIndex = LoadJson(ExportDir / TEXT("meshes/meshes.json"));
-		if (!MeshIndex)
-		{
-			return 1;
-		}
-		for (const TSharedPtr<FJsonValue>& V : MeshIndex->AsArray())
-		{
-			const TSharedPtr<FJsonObject> Entry = V->AsObject();
-			const int32 Index = int32(Entry->GetNumberField(TEXT("index")));
-			if (Meshes.Num() <= Index)
-			{
-				Meshes.SetNum(Index + 1);
-			}
-			Meshes[Index] = Imp.Mesh(Entry);
-			if (Index % 50 == 0)
-			{
-				UE_LOG(LogBW1Import, Display, TEXT("Meshes: %d"), Index);
-			}
-		}
-	}
+	const bool bTerrainOnly = FParse::Param(*Params, TEXT("TerrainOnly"));
 
 	// Landscape inputs.
 	const FString LandDir = ExportDir / LandName;
@@ -780,12 +1608,92 @@ int32 UBW1ImportCommandlet::Main(const FString& Params)
 	const double ScaleZ = Land->GetNumberField(TEXT("scale_z"));
 	const double SeaLevel = Land->GetNumberField(TEXT("sea_level_cm"));
 	const double MapSize = Land->GetNumberField(TEXT("map_size_cm"));
+	const TArray<TSharedPtr<FJsonValue>>& OriginJson = Land->GetArrayField(TEXT("origin_cm"));
+	const TArray<TSharedPtr<FJsonValue>>& PaintJson = Land->GetArrayField(TEXT("paint"));
+	if (OriginJson.Num() != 2 || PaintJson.Num() != 2)
+	{
+		UE_LOG(LogBW1Import, Error, TEXT("land.json is from another version of the exporter: export the land again"));
+		return 1;
+	}
+	const int32 Quads = Size - 1;
+	FLandFrame Frame;
+	Frame.Origin = FVector2f(float(OriginJson[0]->AsNumber()), float(OriginJson[1]->AsNumber()));
+	Frame.Extent = float(Quads * ScaleXY);
+	Frame.SeaLevel = float(SeaLevel);
 	const FString LandPath = FString(Root) / LandName;
-	const FHeights Heights = ImportHeights(LandDir / Land->GetStringField(TEXT("heightmap")), LandPath, Size, ScaleXY, ScaleZ);
-	if (!Heights.Texture)
+
+	// The ground. Its materials take a while to compress, so a run that only
+	// changes how they are put together keeps the ones already imported.
+	const FString GroundPath = FString(Root) / TEXT("Terrain");
+	FGround Ground;
+	if (bTerrainOnly)
+	{
+		Ground.Color = LoadObject<UTexture2DArray>(nullptr, *(GroundPath / TEXT("T_GroundColor.T_GroundColor")));
+		Ground.Detail = LoadObject<UTexture2DArray>(nullptr, *(GroundPath / TEXT("T_GroundDetail.T_GroundDetail")));
+	}
+	if (!Ground.Color || !Ground.Detail)
+	{
+		Ground = ImportGround(TerrainDir, GroundPath);
+	}
+	UTexture2D* Paint[2] = {};
+	for (int32 i = 0; i < 2; ++i)
+	{
+		Paint[i] = ImportPaint(LandDir / PaintJson[i]->AsObject()->GetStringField(TEXT("file")), LandPath, FString::Printf(TEXT("T_Paint%d"), i));
+	}
+	const FHeights Heights = ImportHeights(LandDir / Land->GetStringField(TEXT("heightmap")), LandPath, Size, ScaleXY, ScaleZ, Frame.Origin);
+	if (!Ground.Color || !Ground.Detail || !Paint[0] || !Paint[1] || !Heights.Texture)
 	{
 		return 1;
 	}
+	const FScatter Scatter = MakeScatter(GroundPath, Ground);
+	UMaterial* Terrain = MakeTerrainMaterial(LandPath, Ground, Paint[0], Paint[1], Heights, Frame, Scatter);
+	// Quick enough to iterate on the ground: the map keeps pointing at the material.
+	if (bTerrainOnly)
+	{
+		return 0;
+	}
+
+	FImporter Imp;
+	Imp.ExportDir = ExportDir;
+	Imp.Masters[int32(EObjectBlend::Opaque)] = MakeObjectMaterial(TEXT("M_Object"), EObjectBlend::Opaque);
+	Imp.Masters[int32(EObjectBlend::Masked)] = MakeObjectMaterial(TEXT("M_ObjectMasked"), EObjectBlend::Masked);
+	Imp.Masters[int32(EObjectBlend::Translucent)] = MakeObjectMaterial(TEXT("M_ObjectTranslucent"), EObjectBlend::Translucent);
+	Imp.Masters[int32(EObjectBlend::Additive)] = MakeObjectMaterial(TEXT("M_ObjectAdditive"), EObjectBlend::Additive);
+	UMaterial* Water = MakeWaterMaterial();
+	MakeMoteMaterial();
+	MakeBeamMaterial();
+
+	// Meshes: imported, or with -SkipMeshes those of an earlier run.
+	TArray<UStaticMesh*> Meshes;
+	{
+		const TSharedPtr<FJsonValue> MeshIndex = LoadJson(ExportDir / TEXT("meshes/meshes.json"));
+		if (!MeshIndex)
+		{
+			return 1;
+		}
+		for (const TSharedPtr<FJsonValue>& V : MeshIndex->AsArray())
+		{
+			const TSharedPtr<FJsonObject> Entry = V->AsObject();
+			const int32 Index = int32(Entry->GetNumberField(TEXT("index")));
+			if (Meshes.Num() <= Index)
+			{
+				Meshes.SetNum(Index + 1);
+			}
+			if (bSkipMeshes)
+			{
+				const FString Name = FString::Printf(TEXT("SM_%03d_%s"), Index, *Entry->GetStringField(TEXT("name")));
+				const FString Path = FString(Root) / TEXT("Meshes") / Name;
+				Meshes[Index] = FPackageName::DoesPackageExist(Path) ? LoadObject<UStaticMesh>(nullptr, *(Path + TEXT(".") + Name)) : nullptr;
+				continue;
+			}
+			Meshes[Index] = Imp.Mesh(Entry);
+			if (Index % 50 == 0)
+			{
+				UE_LOG(LogBW1Import, Display, TEXT("Meshes: %d"), Index);
+			}
+		}
+	}
+
 	const TArray<UMaterial*> Draped = {
 		MakeObjectMaterial(TEXT("M_ObjectDraped"), EObjectBlend::Opaque, &Heights),
 		MakeObjectMaterial(TEXT("M_ObjectMaskedDraped"), EObjectBlend::Masked, &Heights),
@@ -797,20 +1705,6 @@ int32 UBW1ImportCommandlet::Main(const FString& Params)
 	{
 		return 0;
 	}
-	UTexture2D* Albedo = ImportTexture(LandDir / Land->GetStringField(TEXT("albedo")), LandPath, TEXT("T_MacroAlbedo"), true);
-	TArray<TPair<FName, UTexture2D*>> Layers;
-	TArray<FString> WeightFiles;
-	for (const TSharedPtr<FJsonValue>& V : Land->GetArrayField(TEXT("layers")))
-	{
-		const TSharedPtr<FJsonObject> L = V->AsObject();
-		const FString Name = L->GetStringField(TEXT("name"));
-		FString Detail;
-		UTexture2D* DetailTex = L->TryGetStringField(TEXT("detail"), Detail)
-			? ImportTexture(LandDir / Detail, LandPath, TEXT("T_Detail_") + Name, true) : nullptr;
-		Layers.Emplace(*Name, DetailTex);
-		WeightFiles.Add(LandDir / L->GetStringField(TEXT("weightmap")));
-	}
-	UMaterial* Terrain = MakeTerrainMaterial(LandPath, Albedo, Layers, float(Size - 1));
 
 	// The map.
 	UWorld* World = UEditorLoadingAndSavingUtils::NewBlankMap(false);
@@ -820,10 +1714,9 @@ int32 UBW1ImportCommandlet::Main(const FString& Params)
 		return 1;
 	}
 	ULandscapeEditorSubsystem* LandscapeEd = GEditor->GetEditorSubsystem<ULandscapeEditorSubsystem>();
-	const int32 Quads = Size - 1;
 	const int32 QuadsPerSection = 63, SectionsPerComponent = 2;
 	const int32 Components = Quads / (QuadsPerSection * SectionsPerComponent);
-	const FVector Centre(Quads * ScaleXY * 0.5, Quads * ScaleXY * 0.5, 0.0);
+	const FVector Centre(Frame.Origin.X + Frame.Extent * 0.5, Frame.Origin.Y + Frame.Extent * 0.5, 0.0);
 	ALandscape* Landscape = LandscapeEd->CreateLandscape(Centre, FRotator::ZeroRotator, FVector(ScaleXY, ScaleXY, ScaleZ),
 		FIntPoint(Components, Components), SectionsPerComponent, QuadsPerSection, Terrain, 2);
 	if (!Landscape)
@@ -833,23 +1726,6 @@ int32 UBW1ImportCommandlet::Main(const FString& Params)
 	}
 	Landscape->SetActorLabel(TEXT("Island"));
 	LandscapeEd->ImportHeightmapFromFile(Landscape, TEXT("Layer"), LandDir / Land->GetStringField(TEXT("heightmap")));
-	for (int32 i = 0; i < Layers.Num(); ++i)
-	{
-		const FString InfoPath = LandPath / TEXT("Layers") / (Layers[i].Key.ToString() + TEXT("_LayerInfo"));
-		ULandscapeLayerInfoObject* Info = FPackageName::DoesPackageExist(InfoPath)
-			? LoadObject<ULandscapeLayerInfoObject>(nullptr, *(InfoPath + TEXT(".") + FPaths::GetBaseFilename(InfoPath)))
-			: LandscapeEd->CreateTargetLayerInfo(Layers[i].Key, LandPath / TEXT("Layers"));
-		if (!Info)
-		{
-			UE_LOG(LogBW1Import, Error, TEXT("No layer info for %s"), *Layers[i].Key.ToString());
-			continue;
-		}
-		if (!Landscape->UpdateTargetLayer(Layers[i].Key, FLandscapeTargetLayerSettings(Info)))
-		{
-			Landscape->AddTargetLayer(Layers[i].Key, FLandscapeTargetLayerSettings(Info));
-		}
-		LandscapeEd->ImportWeightmapFromFile(Landscape, TEXT("Layer"), Layers[i].Key, WeightFiles[i]);
-	}
 
 	// Edit layers merge on the GPU, normally on the editor's tick. Run that now
 	// so the saved components hold the real heights (needs -AllowCommandletRendering).
@@ -858,7 +1734,8 @@ int32 UBW1ImportCommandlet::Main(const FString& Params)
 	FlushRenderingCommands();
 	{
 		const FBox Bounds = Landscape->GetComponentsBoundingBox(true);
-		UE_LOG(LogBW1Import, Display, TEXT("Landscape bounds Z %.0f..%.0f cm"), Bounds.Min.Z, Bounds.Max.Z);
+		UE_LOG(LogBW1Import, Display, TEXT("Landscape bounds X %.0f..%.0f Y %.0f..%.0f Z %.0f..%.0f cm"),
+			Bounds.Min.X, Bounds.Max.X, Bounds.Min.Y, Bounds.Max.Y, Bounds.Min.Z, Bounds.Max.Z);
 	}
 
 	// Sky, sun and atmosphere (all dynamic, for Lumen).

@@ -7,6 +7,7 @@ Landscape for the island and a single-layer-water sea. Mouse, wheel and keyboard
 input in the Unreal window is forwarded to the game.
 
 Nothing from the game is committed: all assets are converted from your own install.
+The ground materials in `assets/terrain` are generated, not the game's.
 
 ## Layout
 
@@ -14,6 +15,7 @@ Nothing from the game is committed: all assets are converted from your own insta
 - `crates/bw1-tool`: the `bw1` CLI that exports land and meshes, and `probe` for checking memory reads against a screenshot.
 - `crates/bw1-bridge`: runs Drydock on a background thread, reads game state, and exposes a C ABI (`libbw1_bridge.dylib`) that Unreal loads.
 - `unreal/BW1`: the UE 5.9 project. `BW1` (runtime) mirrors the game; `BW1Editor` has the `BW1Import` commandlet that builds the map.
+- `assets/terrain`: the ground materials the island is drawn with. See [Terrain](#terrain).
 - `game/`: the DirectX registry key the game checks for, and an example config.
 - `local/` (ignored): your config, checkpoint, exports.
 
@@ -50,7 +52,7 @@ Nothing from the game is committed: all assets are converted from your own insta
    ```
 
    ```bash
-   "/Users/Shared/Epic Games/UE_5.9/Engine/Binaries/Mac/UnrealEditor.app/Contents/MacOS/UnrealEditor" "$PWD/unreal/BW1/BW1.uproject" -run=BW1Import -unattended -nopause
+   "/Users/Shared/Epic Games/UE_5.9/Engine/Binaries/Mac/UnrealEditor.app/Contents/MacOS/UnrealEditor" "$PWD/unreal/BW1/BW1.uproject" -run=BW1Import -AllowCommandletRendering -unattended -nopause
    ```
 
 6. Open `unreal/BW1/BW1.uproject` and press Play, or run it with `-game`. It starts on the original game's own frames, so the menus, new game, loading and saving all work. Press Tab to switch to this renderer and back. `-BW1Modern` starts on this renderer instead.
@@ -72,7 +74,42 @@ draw the recorded camera and objects again without running the game. It writes
 - Camera: `LH3DCamera` at `0xEA1DB8` (position, focus, horizontal FOV). Unreal uses the same horizontal FOV.
 - Objects: the draw list that `GLandscape::PreDraw` fills each frame. Each one has a 3×4 matrix and a mesh pointer, and the pointer's index in the mesh pack is the `AllMeshes.g3d` index. Meshes the game loads from their own files (the temple, the intro family, creatures) are exported too, from index 1000. The bridge parses those from game memory once per pointer and matches them by shape, since the game fills in their bounding boxes on load.
 - Input: the cursor position is normalised to the game's 4:3 view. The vertical position is scaled so a point under the cursor in Unreal is the same point in the game, even with a wider window.
-- Terrain: a 2017² heightmap (four samples per game cell), four paint layers from the game's country types, a 4K colour map baked from the game's own land textures, and the game's textures as tiled close-up detail.
+- Terrain: a 2017² heightmap of the island and the sea around it (eight samples per game cell), and two paint maps that say what the game's land textures stand for at each point. See [Terrain](#terrain).
+
+## Terrain
+
+The game's land is 10 m cells, each with one of a handful of small textures. The
+renderer keeps where things are and replaces how they look.
+
+- `bw1 export-land` sorts each land texture by its average colour into a ground
+  cover: grass, wild grass, forest floor, earth, rock or sand. It writes how much
+  of each lies where as `paint0.png` and `paint1.png`, with white drawings such as
+  the chalk giant kept texel for texel. The heightmap covers only the island, at
+  1.25 m a sample. Steep ground gets crags and ledges added, since a 10 m cell
+  holds the shape of a mountain and nothing finer. Level ground, where things
+  stand, is left as the game has it.
+- The landscape material (`M_Terrain`, written by `BW1Import`) draws each cover
+  with a material from `assets/terrain`. The lie of the land decides the rest:
+  bare cliff where it is too steep for soil, scree under the cliffs, slabs where
+  the game paints rock on gentler ground, shingle at the waterline, sand only on
+  beaches, and earth where the turf has worn through. Cliffs are textured from
+  three sides so that nothing stretches, and flat covers are laid without a
+  visible repeat.
+- The landscape scatters grass tufts and boulders over itself with Unreal's
+  landscape grass. The material says how thickly, from the same covers: tufts on
+  turf above the waterline, boulders on scree and slabs and a few in the meadows.
+  Both meshes are built by `BW1Import`. They are placed while the game runs
+  (`grass.GrassMap.UseRuntimeGeneration` in `DefaultEngine.ini`), since the
+  import commandlet cannot bake them into the map.
+- `assets/terrain/<name>_{basecolor,normal,roughness,height}.jpg` are seamless
+  2048² materials generated from text prompts with fal.ai's PATINA
+  (`fal-ai/patina/material`). To replace one, overwrite its four files and import
+  again. Normal maps are green-up, as OpenGL has them.
+
+`BW1Import -SkipMeshes` builds the map again with the meshes of an earlier
+import. `-TerrainOnly` writes only the terrain material and what it scatters, and
+keeps the ground textures already imported: a minute, to try a change to the
+shader. `-Terrain=<dir>` reads the ground materials from elsewhere.
 
 ## Tools
 
