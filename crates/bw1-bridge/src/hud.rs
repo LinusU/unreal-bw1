@@ -44,6 +44,11 @@ const PROMPT_TINT: usize = 0x134;
 const PROMPT_NEXT: usize = 0x13C;
 /// Prompt flag: placed at the hand rather than at its own x and y.
 pub const AT_HAND: u32 = 0x02;
+/// A prompt for a key rather than a mouse button, the mode `DrawKeyOrMouse` tells
+/// it by. The field of the mouse's picture then points to the key's name, and the
+/// prompt gets this flag of ours, with the name as its text.
+const KEY_MODE: u32 = u32::MAX;
+pub const KEY: u32 = 0x1_0000;
 /// More prompts than the game ever shows at once.
 pub const MAX_PROMPTS: usize = 4;
 /// Which side of the hand prompts go: set once the hand is in the right third of
@@ -246,14 +251,21 @@ fn read_prompts(dd: &mut Drydock, hand: Option<[f32; 3]>, hud: &mut Hud) -> Resu
         } else {
             (word(PROMPT_X) as i32 as f32, word(PROMPT_Y) as i32 as f32)
         };
+        let key = word(PROMPT_MODE) == KEY_MODE;
+        let (text, flags, mode, button, mouse) = if key {
+            let name = dd.read(word(PROMPT_MOUSE), 2 * PROMPT_TEXT_LEN).map(|n| wide(&n)).unwrap_or_default();
+            (name, flags | KEY, 0, 0, 3)
+        } else {
+            (wide(&b[PROMPT_TEXT..PROMPT_TEXT + 2 * PROMPT_TEXT_LEN]), flags, word(PROMPT_MODE), word(PROMPT_BUTTON), word(PROMPT_MOUSE))
+        };
         hud.prompts.push(Prompt {
-            text: wide(&b[PROMPT_TEXT..PROMPT_TEXT + 2 * PROMPT_TEXT_LEN]),
+            text,
             x,
             y,
             flags,
-            mode: word(PROMPT_MODE),
-            button: word(PROMPT_BUTTON),
-            mouse: word(PROMPT_MOUSE),
+            mode,
+            button,
+            mouse,
             icon: word(PROMPT_ICON),
             color: word(PROMPT_COLOR),
             tint: word(PROMPT_TINT),

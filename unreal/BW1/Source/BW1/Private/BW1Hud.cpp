@@ -19,6 +19,8 @@ namespace
 	/** Prompt flags: at the hand, and with four arrows round the picture. */
 	constexpr uint32 AtHand = 0x02;
 	constexpr uint32 Arrows = 0xF00;
+	/** Ours: a prompt for a key (its text is the key's name) rather than a mouse button. */
+	constexpr uint32 KeyCap = 0x10000;
 	/** Prompt text height, and the clearance the game keeps round the picture. */
 	constexpr double PromptText = 16.0;
 
@@ -325,3 +327,25 @@ void FBW1Hud::Draw(UCanvas* Canvas, const FBox2D& Rect, double Seconds, FProject
 		}
 	}
 }
+		if (P.Flags & KeyCap)
+		{
+			// A key of the keyboard, as the game draws it: a pale cap on a darker base, the
+			// key's name on it. Its right edge is at the prompt's spot, centred on it.
+			constexpr double CapHeight = 18.0, Base = 5.0, Pad = 7.0, KeyText = 10.0;
+			const FSlateFontInfo KeyFont = Font(KeyText * S);
+			const double Wide = Width(String, KeyFont) / S + 2.0 * Pad;
+			const FVector2D Corner(P.X - 3.0 - Wide, P.Y - CapHeight * 0.5 - 1.0);
+			const float Fade = Argb(P.Tint).A;
+			const auto Plate = [&](FVector2D From, FVector2D Size, FLinearColor C)
+			{
+				FCanvasTileItem Item(At(From.X, From.Y), Size * S, C);
+				Item.BlendMode = SE_BLEND_Translucent;
+				Canvas->DrawItem(Item);
+			};
+			Plate(Corner + FVector2D(-1.0, 1.0), FVector2D(Wide + 2.0, CapHeight + Base), FLinearColor(0.10f, 0.08f, 0.04f, Fade));
+			Plate(Corner + FVector2D(0.0, Base), FVector2D(Wide, CapHeight - Base * 0.4), FLinearColor(0.33f, 0.28f, 0.17f, Fade));
+			Plate(Corner, FVector2D(Wide, CapHeight - 1.0), FLinearColor(0.74f, 0.71f, 0.58f, Fade));
+			Plate(Corner + FVector2D(0.0, CapHeight * 0.55), FVector2D(Wide, CapHeight * 0.45 - 1.0), FLinearColor(0.82f, 0.80f, 0.68f, Fade));
+			Text(Canvas, String, KeyFont, At(Corner.X + Pad, Corner.Y + (CapHeight - KeyText) * 0.5 - 1.0), FLinearColor(0.1f, 0.08f, 0.05f, Fade), 0.0);
+			continue;
+		}
