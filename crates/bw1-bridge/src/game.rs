@@ -586,9 +586,6 @@ impl Reader {
             self.advisor_skins[k] = skin;
             if let Some(mut p) = p {
                 p.id = complex;
-                // Their meshes are stored mirrored, and their bones mirror them back:
-                // as the game winds them they face out.
-                p.mirrored = !p.mirrored;
                 posed.push(p);
             }
         }

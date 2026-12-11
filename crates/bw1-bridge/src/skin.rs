@@ -21,8 +21,10 @@ pub struct Posed {
     pub uvs: Vec<[f32; 2]>,
     /// Triangles as the game winds them (clockwise seen from the front).
     pub indices: Vec<u32>,
-    /// The bones turn it inside out (a left hand drawn from the right): wound the
-    /// other way round.
+    /// Its triangles, posed, turn their backs to where its normals point: wound the
+    /// other way round. Bones that mirror a mesh do so (a left hand drawn from the
+    /// right), unless the mesh is stored mirrored, as the advisors and the intro's
+    /// family are, and they only put it right.
     pub mirrored: bool,
 }
 
@@ -74,16 +76,8 @@ impl Skin {
             positions.push(transform(m, p, 1.0));
             normals.push(normalize(transform(m, n, 0.0)));
         }
-        Posed {
-            id: 0,
-            mesh,
-            mesh_ptr: self.mesh_ptr,
-            positions,
-            normals,
-            uvs: self.uvs.clone(),
-            indices: self.indices.clone(),
-            mirrored: determinant(&bones[0]) < 0.0,
-        }
+        let mirrored = turned_away(&positions, &normals, &self.indices);
+        Posed { id: 0, mesh, mesh_ptr: self.mesh_ptr, positions, normals, uvs: self.uvs.clone(), indices: self.indices.clone(), mirrored }
     }
 }
 
@@ -93,6 +87,21 @@ pub fn transform(m: &[f32; 12], p: [f32; 3], w: f32) -> [f32; 3] {
         m[1] * p[0] + m[4] * p[1] + m[7] * p[2] + m[10] * w,
         m[2] * p[0] + m[5] * p[1] + m[8] * p[2] + m[11] * w,
     ]
+}
+
+/// Whether most triangles, as wound, face away from their corners' normals.
+fn turned_away(positions: &[[f32; 3]], normals: &[[f32; 3]], indices: &[u32]) -> bool {
+    let mut away = 0i64;
+    for t in indices.chunks_exact(3) {
+        let [a, b, c] = [t[0], t[1], t[2]].map(|i| i as usize);
+        let (Some(&pa), Some(&pb), Some(&pc)) = (positions.get(a), positions.get(b), positions.get(c)) else { continue };
+        let (u, v) = ([pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]], [pc[0] - pa[0], pc[1] - pa[1], pc[2] - pa[2]]);
+        let face = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
+        let n = [a, b, c].iter().filter_map(|&i| normals.get(i)).fold([0.0; 3], |s, n| [s[0] + n[0], s[1] + n[1], s[2] + n[2]]);
+        let dot = face[0] * n[0] + face[1] * n[1] + face[2] * n[2];
+        away += if dot < 0.0 { 1 } else if dot > 0.0 { -1 } else { 0 };
+    }
+    away > 0
 }
 
 pub fn determinant(m: &[f32; 12]) -> f32 {
@@ -132,9 +141,34 @@ mod tests {
         assert!(!hand.mirrored);
     }
 
+    /// One triangle on one bone, facing +z.
+    fn triangle(normal: f32) -> Skin {
+        Skin {
+            mesh_ptr: 1,
+            bone_of: vec![0; 3],
+            bones: 1,
+            positions: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            normals: vec![[0.0, 0.0, normal]; 3],
+            uvs: vec![[0.0, 0.0]; 3],
+            indices: vec![0, 1, 2],
+        }
+    }
+
+    const MIRROR: [f32; 12] = [-1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0];
+
     #[test]
     fn a_mirroring_bone_says_so() {
-        let mirror = [-1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0];
-        assert!(skin().pose(0, &[mirror, mirror]).mirrored);
+        assert!(!triangle(1.0).pose(0, &[[1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]]).mirrored);
+        assert!(triangle(1.0).pose(0, &[MIRROR]).mirrored);
+    }
+
+    #[test]
+    fn a_mesh_stored_mirrored_is_put_right_by_mirroring_bones() {
+        // Its winding and its normals disagree until the bone mirrors it.
+        let mut stored = triangle(1.0);
+        stored.indices = vec![0, 2, 1];
+        stored.normals = vec![[0.0, 0.0, 1.0]; 3];
+        assert!(stored.pose(0, &[[1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]]).mirrored);
+        assert!(!stored.pose(0, &[MIRROR]).mirrored);
     }
 }
