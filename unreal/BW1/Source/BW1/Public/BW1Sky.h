@@ -56,13 +56,15 @@ public:
 	UPROPERTY(EditAnywhere, Config, Category = "Black & White|Sun")
 	float NoonElevation = 52.f;
 
-	/** Where the noon sun stands, as a compass bearing in degrees from Unreal's +X towards +Y. */
+	/** Where the noon sun stands, as a compass bearing in degrees from Unreal's +X
+	 * towards +Y. The game's sun keeps to 225 all day (LH3DSky, 0xFA2710). */
 	UPROPERTY(EditAnywhere, Config, Category = "Black & White|Sun")
-	float NoonBearing = 215.f;
+	float NoonBearing = 225.f;
 
-	/** How far round from there the sun rises and sets, in degrees. */
+	/** How far round from there the sun rises and sets, in degrees: the game's only
+	 * rises and sinks. */
 	UPROPERTY(EditAnywhere, Config, Category = "Black & White|Sun")
-	float BearingSwing = 100.f;
+	float BearingSwing = 0.f;
 
 	/** The noon sun's light. */
 	UPROPERTY(EditAnywhere, Config, Category = "Black & White|Light")
