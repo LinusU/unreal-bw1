@@ -61,8 +61,9 @@ The ground materials in `assets/terrain` are generated, not the game's.
 
 Press Cmd+P to save the game's own frame and our render of the same frame to
 `local/compare/<time>/`: `original.png`, `renderer.png`, `side-by-side.png`, and
-`info.json` with the camera, the cursor position and every object drawn. The game
-is paused while the lighting settles, up to about two seconds.
+`info.json` with the camera, the cursor position and every object drawn, and
+`checkpoint.ddck`, a Drydock checkpoint of the game at that frame (about 50 MB).
+The game is paused while the lighting settles, up to about two seconds.
 
 Add `-BW1Replay=<that folder> -RenderOffscreen` to the `-game` command line to
 draw the recorded camera and objects again without running the game. It waits for

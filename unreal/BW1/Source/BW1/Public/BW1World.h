@@ -276,6 +276,10 @@ private:
 	int32 ReplayFramesHeld = 0;
 
 	ECompare Compare = ECompare::Idle;
+	/** Where the comparison in progress is saved, named for when the game was held. */
+	FString CompareDir;
+	/** The game checkpoint for the last comparison is still being written. */
+	bool bCompareCheckpointPending = false;
 	/** Rendered frames left before the screenshot. */
 	int32 CompareFramesLeft = 0;
 	double CompareDeadline = 0.0;

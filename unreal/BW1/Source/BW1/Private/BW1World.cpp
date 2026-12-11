@@ -239,6 +239,11 @@ void ABW1World::Tick(float DeltaSeconds)
 			ApplyHand(Status.HandMesh, Status.HandTopology, HandVertices, HandIndices);
 			PoseHand(1.f);
 			HandFrom = HandTo;
+			// The game as it is held, so this moment can be played on from later.
+			CompareDir = ResolveProjectPath(CompareDirectory) / FDateTime::Now().ToString(TEXT("%Y%m%d-%H%M%S"));
+			IFileManager::Get().MakeDirectory(*CompareDir, /*Tree=*/true);
+			Bridge->Checkpoint(FPaths::ConvertRelativePathToFull(CompareDir / TEXT("checkpoint.ddck")));
+			bCompareCheckpointPending = true;
 			Compare = ECompare::Settling;
 			// Lumen and streaming need longer if we were not rendering the world.
 			CompareFramesLeft = bCompareFromOriginal ? 120 : 30;
@@ -960,6 +965,24 @@ void ABW1World::StartCompare()
 
 void ABW1World::TickCompare()
 {
+	if (bCompareCheckpointPending && Bridge)
+	{
+		FString CheckpointError;
+		const int32 State = Bridge->CheckpointState(CheckpointError);
+		if (State != 1)
+		{
+			bCompareCheckpointPending = false;
+			if (State < 0)
+			{
+				const FString Message = FString::Printf(TEXT("Could not save the game checkpoint: %s"), *CheckpointError);
+				UE_LOG(LogBW1, Error, TEXT("%s"), *Message);
+				if (GEngine)
+				{
+					GEngine->AddOnScreenDebugMessage(-1, 8.f, FColor::Red, Message);
+				}
+			}
+		}
+	}
 	if (Compare == ECompare::Idle)
 	{
 		return;
@@ -1033,8 +1056,7 @@ void ABW1World::SaveCompare(int32 Width, int32 Height, const TArray<FColor>& Ren
 		FMemory::Memcpy(&Both[y * BothW + ScaledW + Gap], &Ours[y * W], W * sizeof(FColor));
 	}
 
-	const FString Dir = ResolveProjectPath(CompareDirectory) / FDateTime::Now().ToString(TEXT("%Y%m%d-%H%M%S"));
-	IFileManager::Get().MakeDirectory(*Dir, /*Tree=*/true);
+	const FString& Dir = CompareDir;
 	auto Save = [&Dir](const TCHAR* Name, const TArray<FColor>& Data, int32 SizeX, int32 SizeY)
 	{
 		return FImageUtils::SaveImageByExtension(*(Dir / Name), FImageView(Data.GetData(), SizeX, SizeY));

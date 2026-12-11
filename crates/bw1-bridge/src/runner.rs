@@ -5,6 +5,7 @@ use crate::game::Snapshot;
 use crate::session::{Config, Session};
 use anyhow::Result;
 use serde_json::Value;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
@@ -27,6 +28,10 @@ pub struct Shared {
     /// The guest is stopped after a presented frame, and `frame` and `snapshot` are
     /// both of that frame (see [`Runner::set_hold`]).
     pub held: bool,
+    /// A checkpoint asked for with [`Runner::checkpoint`] is being written.
+    pub checkpoint_pending: bool,
+    /// Why the last checkpoint could not be written, if it could not.
+    pub checkpoint_error: Option<String>,
 }
 
 /// Guest seconds between snapshots: at most 30 a second, which only matters when the
@@ -37,6 +42,7 @@ pub const SNAPSHOT_INTERVAL: f64 = 1.0 / 30.0 - 0.002;
 pub struct Runner {
     shared: Arc<Mutex<Shared>>,
     input: Sender<Value>,
+    checkpoints: Sender<PathBuf>,
     stop: Arc<AtomicBool>,
     original: Arc<AtomicBool>,
     hold: Arc<AtomicBool>,
@@ -47,6 +53,7 @@ impl Runner {
     pub fn start(cfg: Config) -> Self {
         let shared = Arc::new(Mutex::new(Shared { screen: (800, 600), ..Default::default() }));
         let (tx, rx) = channel();
+        let (cp_tx, cp_rx) = channel();
         let stop = Arc::new(AtomicBool::new(false));
         let original = Arc::new(AtomicBool::new(false));
         let hold = Arc::new(AtomicBool::new(false));
@@ -55,13 +62,13 @@ impl Runner {
             std::thread::Builder::new()
                 .name("bw1-drydock".into())
                 .spawn(move || {
-                    if let Err(e) = run(cfg, &shared, rx, &stop, &original, &hold) {
+                    if let Err(e) = run(cfg, &shared, rx, cp_rx, &stop, &original, &hold) {
                         shared.lock().unwrap().error = Some(format!("{e:#}"));
                     }
                 })
                 .expect("spawn bridge thread")
         };
-        Self { shared, input: tx, stop, original, hold, thread: Some(thread) }
+        Self { shared, input: tx, checkpoints: cp_tx, stop, original, hold, thread: Some(thread) }
     }
 
     /// Also capture the game's own frames (costs a PNG round trip per frame).
@@ -82,6 +89,17 @@ impl Runner {
         }
     }
 
+    /// Save a Drydock checkpoint of the guest to `path` before it runs any further.
+    /// Asked while held, it is of the held frame. See `checkpoint_pending`.
+    pub fn checkpoint(&self, path: PathBuf) {
+        {
+            let mut sh = self.shared();
+            sh.checkpoint_pending = true;
+            sh.checkpoint_error = None;
+        }
+        let _ = self.checkpoints.send(path);
+    }
+
     pub fn shared(&self) -> std::sync::MutexGuard<'_, Shared> {
         self.shared.lock().unwrap()
     }
@@ -100,7 +118,14 @@ impl Drop for Runner {
     }
 }
 
-fn run(cfg: Config, shared: &Mutex<Shared>, input: Receiver<Value>, stop: &AtomicBool, original: &AtomicBool, hold: &AtomicBool) -> Result<()> {
+fn run(
+    cfg: Config,
+    shared: &Mutex<Shared>,
+    input: Receiver<Value>,
+    checkpoints: Receiver<PathBuf>,
+    stop: &AtomicBool, original: &AtomicBool,
+    hold: &AtomicBool,
+) -> Result<()> {
     let mut s = Session::open(&cfg)?;
     let mut wall0 = Instant::now();
     let virt0 = s.virtual_s;
@@ -109,6 +134,14 @@ fn run(cfg: Config, shared: &Mutex<Shared>, input: Receiver<Value>, stop: &Atomi
     // When the current hold began.
     let mut held_since: Option<Instant> = None;
     while !stop.load(Ordering::Relaxed) {
+        // Before the hold check, so a held guest is saved as it is held.
+        for path in checkpoints.try_iter() {
+            let label = path.parent().and_then(|d| d.file_name()).map(|n| n.to_string_lossy().into_owned());
+            let result = s.checkpoint(&path, label.as_deref().unwrap_or(""));
+            let mut sh = shared.lock().unwrap();
+            sh.checkpoint_pending = false;
+            sh.checkpoint_error = result.err().map(|e| format!("{e:#}"));
+        }
         if let Some(since) = held_since {
             if hold.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_millis(5));

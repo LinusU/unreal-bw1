@@ -322,6 +322,35 @@ pub unsafe extern "C" fn bw1_held(h: *mut Handle) -> i32 {
     unsafe { &*h }.runner.shared().held as i32
 }
 
+/// Save a Drydock checkpoint of the guest to `path` (UTF-8) before it runs any
+/// further; asked while held, it is of the held frame. See [`bw1_checkpoint_state`].
+///
+/// # Safety
+/// `h` from [`bw1_start`]; `path` a valid NUL-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bw1_checkpoint(h: *mut Handle, path: *const c_char) {
+    let path = unsafe { CStr::from_ptr(path) }.to_string_lossy().into_owned();
+    unsafe { &*h }.runner.checkpoint(path.into());
+}
+
+/// 1 while the checkpoint asked for last is being written, -1 if it could not be
+/// (see [`bw1_last_error`]), else 0.
+///
+/// # Safety
+/// `h` from [`bw1_start`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bw1_checkpoint_state(h: *mut Handle) -> i32 {
+    let sh = unsafe { &*h }.runner.shared();
+    if sh.checkpoint_pending {
+        1
+    } else if let Some(e) = &sh.checkpoint_error {
+        set_error(e);
+        -1
+    } else {
+        0
+    }
+}
+
 /// The game's newest own frame as tightly packed RGBA8, or null if there is none
 /// yet. Writes its size and a serial that changes with every new frame. The pixels
 /// stay valid until the next call.

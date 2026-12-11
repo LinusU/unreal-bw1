@@ -118,6 +118,10 @@ public:
 	void SetHold(bool bOn);
 	/** The guest is stopped: Poll and Frame give the same guest frame. */
 	bool IsHeld() const;
+	/** Save a Drydock checkpoint to Path before the guest runs further; while held, of the held frame. */
+	void Checkpoint(const FString& Path);
+	/** 1 while that checkpoint is being written, -1 if it failed (OutError says why), else 0. */
+	int32 CheckpointState(FString& OutError) const;
 	/** The game's newest own frame (RGBA8, valid until the next call), or null. */
 	const uint8* Frame(uint32& OutWidth, uint32& OutHeight, uint64& OutSerial);
 
@@ -143,6 +147,8 @@ private:
 	const uint8* (*FrameFn)(void*, uint32*, uint32*, uint64*) = nullptr;
 	void (*SetHoldFn)(void*, int32) = nullptr;
 	int32 (*HeldFn)(void*) = nullptr;
+	void (*CheckpointFn)(void*, const char*) = nullptr;
+	int32 (*CheckpointStateFn)(void*) = nullptr;
 };
 
 /** Windows virtual-key code for an Unreal key, or 0 if the game has no equivalent. */

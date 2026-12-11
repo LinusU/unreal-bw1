@@ -51,6 +51,8 @@ TUniquePtr<FBW1Bridge> FBW1Bridge::Start(const FString& LibraryPath, const FStri
 	Resolve(B->FrameFn, TEXT("bw1_frame"));
 	Resolve(B->SetHoldFn, TEXT("bw1_set_hold"));
 	Resolve(B->HeldFn, TEXT("bw1_held"));
+	Resolve(B->CheckpointFn, TEXT("bw1_checkpoint"));
+	Resolve(B->CheckpointStateFn, TEXT("bw1_checkpoint_state"));
 	if (!bOk)
 	{
 		return nullptr;
@@ -162,6 +164,21 @@ void FBW1Bridge::SetHold(bool bOn)
 bool FBW1Bridge::IsHeld() const
 {
 	return HeldFn(Handle) != 0;
+}
+
+void FBW1Bridge::Checkpoint(const FString& Path)
+{
+	CheckpointFn(Handle, TCHAR_TO_UTF8(*Path));
+}
+
+int32 FBW1Bridge::CheckpointState(FString& OutError) const
+{
+	const int32 State = CheckpointStateFn(Handle);
+	if (State < 0)
+	{
+		OutError = GetError();
+	}
+	return State;
 }
 
 const uint8* FBW1Bridge::Frame(uint32& OutWidth, uint32& OutHeight, uint64& OutSerial)
