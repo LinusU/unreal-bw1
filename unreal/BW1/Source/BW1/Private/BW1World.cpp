@@ -139,6 +139,7 @@ void ABW1World::BeginPlay()
 		FJsonSerializer::Serialize(Config.ToSharedRef(), TJsonWriterFactory<>::Create(&ConfigJson));
 		UE_LOG(LogBW1, Display, TEXT("Starting the game from %s"), *Restore);
 	}
+	FParse::Value(FCommandLine::Get(), TEXT("BW1Capture="), CaptureAfter);
 	Bridge = FBW1Bridge::Start(ResolveProjectPath(BridgeLibrary), ConfigJson, Error);
 	if (!Bridge)
 	{
@@ -285,6 +286,20 @@ void ABW1World::Tick(float DeltaSeconds)
 		if (Bridge && bForwardInput)
 		{
 			ForwardMouse();
+		}
+	}
+	if (CaptureAfter >= 0.0 && Bridge && Status.InGame && Compare == ECompare::Idle)
+	{
+		const double Now = FPlatformTime::Seconds();
+		if (CaptureClock == 0.0)
+		{
+			CaptureClock = Now;
+		}
+		else if (Now - CaptureClock >= CaptureAfter)
+		{
+			CaptureAfter = -1.0;
+			bQuitAfterCompare = true;
+			StartCompare();
 		}
 	}
 	TickCompare();
@@ -1008,6 +1023,11 @@ void ABW1World::TickCompare()
 	}
 	if (Compare == ECompare::Idle)
 	{
+		if (bQuitAfterCompare && !bCompareCheckpointPending)
+		{
+			bQuitAfterCompare = false;
+			UKismetSystemLibrary::QuitGame(this, nullptr, EQuitPreference::Quit, false);
+		}
 		return;
 	}
 	if (!Bridge || FPlatformTime::Seconds() > CompareDeadline)

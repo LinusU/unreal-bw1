@@ -182,7 +182,8 @@ private:
 	 * `-BW1Replay=<comparison dir>`: draw what its info.json recorded, without the
 	 * game, save replay.png there, then quit. For checking renderer changes.
 	 * `-BW1Restore=<comparison dir>` instead runs the game on from that moment, from
-	 * the checkpoint.ddck saved with it.
+	 * the checkpoint.ddck saved with it. `-BW1Capture=<seconds>` saves a comparison
+	 * that long after the game is first in a land, as Cmd+P would, then quits.
 	 */
 	bool LoadReplay(const FString& Dir);
 	void TickReplay();
@@ -282,6 +283,11 @@ private:
 	FString CompareDir;
 	/** The game checkpoint for the last comparison is still being written. */
 	bool bCompareCheckpointPending = false;
+	/** -BW1Capture: seconds in a land before the comparison, or negative for none. */
+	double CaptureAfter = -1.0;
+	/** When the game was first seen in a land, for -BW1Capture. */
+	double CaptureClock = 0.0;
+	bool bQuitAfterCompare = false;
 	/** Rendered frames left before the screenshot. */
 	int32 CompareFramesLeft = 0;
 	double CompareDeadline = 0.0;

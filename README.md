@@ -71,7 +71,10 @@ the shaders and textures in view, lets the lighting settle, writes `replay.png`
 to the folder, then quits.
 
 Add `-BW1Restore=<that folder>` (or just its name, like `20261211-160758`) instead
-to run the game on from that moment, from its `checkpoint.ddck`.
+to run the game on from that moment, from its `checkpoint.ddck`. With
+`-BW1Capture=<seconds>` as well, it saves a new comparison that long after the
+game is in a land, as Cmd+P would, and quits: a check of a fix that needs the
+running game, in about ten seconds.
 
 ## How it maps
 
