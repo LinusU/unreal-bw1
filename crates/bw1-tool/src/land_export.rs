@@ -30,12 +30,14 @@ const LANDSCAPE_SCALE_Z: f32 = 100.0;
 const SEA_ALTITUDE: u8 = 2;
 /// How far below the original (flat) sea floor the shelf drops, in metres.
 const MAX_SEA_DEPTH: f32 = 60.0;
-/// The water surface, in metres: just under the altitude-3 beach ring that circles
+/// The water surface, in metres: halfway up to the altitude-3 beach ring that circles
 /// every island, so the altitude 0–2 shallows are under water and the beach is not.
-const SEA_LEVEL_M: f32 = (SEA_ALTITUDE as f32 + 0.85) * lnd::HEIGHT_UNIT;
+/// Halfway, the waterline runs smoothly between the cells instead of hugging each
+/// beach vertex.
+const SEA_LEVEL_M: f32 = (SEA_ALTITUDE as f32 + 0.5) * lnd::HEIGHT_UNIT;
 /// How much the ground near the waterline is roughened, in metres up or down, and
 /// how far above or below the sea that fades out.
-const SHORE_ROUGHNESS_M: f32 = 0.45;
+const SHORE_ROUGHNESS_M: f32 = 0.12;
 const SHORE_BAND_M: f32 = 1.2;
 
 #[derive(Serialize)]
@@ -175,6 +177,17 @@ pub fn export(lnd_path: &Path, out: &Path) -> Result<LandManifest> {
         if !is_land[i] {
             base[i] -= depth[i];
         }
+    }
+    // The coast follows the 10 m cells in steps; round it off where the ground is
+    // near the sea, and leave higher ground as it is.
+    // Cliffs count as no higher than that, or they would lift the beach at their foot.
+    let cap = SEA_LEVEL_M + 3.0 * lnd::HEIGHT_UNIT;
+    let capped: Vec<f32> = base.iter().map(|&h| h.min(cap)).collect();
+    let mut soft = box_blur(&capped, n, 1);
+    soft = box_blur(&soft, n, 1);
+    for i in 0..n * n {
+        let low = 1.0 - smoothstep(SEA_LEVEL_M + lnd::HEIGHT_UNIT, cap, base[i]);
+        base[i] += (soft[i] - base[i]) * low;
     }
     let sample = |xf: f32, zf: f32| catmull_rom_2d(&base, n, xf, zf);
 
