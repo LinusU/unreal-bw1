@@ -37,6 +37,7 @@
 #include "Materials/MaterialExpressionVertexNormalWS.h"
 #include "Materials/MaterialExpressionPixelDepth.h"
 #include "Materials/MaterialExpressionSceneDepth.h"
+#include "Materials/MaterialExpressionSceneDepthWithoutWater.h"
 #include "Materials/MaterialExpressionShadowReplace.h"
 #include "Materials/MaterialExpressionSkyAtmosphereLightDirection.h"
 #include "Materials/MaterialExpressionTextureObject.h"
@@ -1426,51 +1427,125 @@ return saturate(float2(Tufts, Stones));
 		return M;
 	}
 
-	/** Single-layer water with procedural swell. */
+	/**
+	 * The sea surface: a spectrum of wind waves and ripples, each faded out as it gets
+	 * too fine for its pixel and handed on to the roughness instead, and foam where
+	 * the water runs up the shore.
+	 */
+	const TCHAR* WaterShader = TEXT(R"(
+struct FBW1Sea
+{
+	float Hash(float2 P)
+	{
+		float3 Q = frac(P.xyx * 0.1031);
+		Q += dot(Q, Q.yzx + 33.33);
+		return frac((Q.x + Q.y) * Q.z);
+	}
+	float Noise(float2 P)
+	{
+		float2 I = floor(P), F = P - I;
+		F = F * F * (3 - 2 * F);
+		return lerp(lerp(Hash(I), Hash(I + float2(1, 0)), F.x), lerp(Hash(I + float2(0, 1)), Hash(I + float2(1, 1)), F.x), F.y);
+	}
+};
+FBW1Sea S;
+// Metres from here on, kept small for precision.
+float2 P = (WorldPos.xy - 250000) * 0.01;
+float2 Footprint = fwidth(P);
+float Pixel = max(max(Footprint.x, Footprint.y), 1e-4);
+
+// How deep the water is under this point, near enough: what the eye sees through
+// it, tilted upright.
+float Depth = max(SceneDepth - PixelDepth, 0) * abs(ToCamera.z);
+float Open = smoothstep(10, 600, Depth);
+
+// Wind comes in gusts that drift over the sea, roughening it in patches and leaving
+// it glassy between them.
+float2 Drift = P * 0.0035 + T * float2(0.004, 0.0025);
+float Gust = smoothstep(0.25, 0.8, 0.65 * S.Noise(Drift * 4) + 0.35 * S.Noise(Drift * 13 + 3.1));
+// Bend the wave fronts a little so no two crests run quite parallel.
+float2 Q = P + (float2(S.Noise(P * 0.021 + 1.7), S.Noise(P * 0.021 + 5.3)) - 0.5) * 9;
+
+const int Count = 36;
+const float Wind = 0.6;
+float2 Grad = 0;
+float Lost = 0;
+for (int i = 0; i < Count; i++)
+{
+	float Rank = i / float(Count - 1);
+	float H1 = frac(sin(i * 12.9898 + 1.3) * 43758.5453);
+	float H2 = frac(sin(i * 78.233 + 4.1) * 23421.631);
+	float H3 = frac(sin(i * 39.425 + 7.7) * 17431.117);
+	// From 80 m swell down to 4 cm ripples.
+	float Len = 80 * pow(0.81, i) * lerp(0.88, 1.14, H1);
+	// Long waves follow the wind; short ones go every which way.
+	float A = Wind + (H2 - 0.5) * lerp(0.9, 3.4, Rank);
+	float2 D = float2(cos(A), sin(A));
+	float Speed = sqrt(9.81 * Len / 6.2831853);
+	float Slope = lerp(0.03, 0.06, Rank);
+	// Ripples come and go with the gusts; the swell dies in the shallows.
+	Slope *= lerp(1, lerp(0.15, 1.35, Gust), smoothstep(12, 1, Len));
+	Slope *= lerp(lerp(0.15, 1, Open), 1, smoothstep(3, 0.5, Len));
+	// Too fine for its pixel: it can no longer be seen, only felt as roughness.
+	float Seen = smoothstep(2, 6, Len / Pixel);
+	float Phase = frac((dot(Q, D) - Speed * T) / Len + H3) * 6.2831853;
+	Grad += D * (Slope * Seen * cos(Phase));
+	Lost += 0.5 * Slope * Slope * (1 - Seen * Seen);
+}
+
+// Foam where the water runs up the beach.
+float Swash = 0.5 + 0.5 * sin(T * 0.7 + S.Noise(P * 0.09) * 14);
+float Broken = (S.Noise(P * 0.9 + T * 0.03) - 0.5) * 10;
+float Edge = 1 - smoothstep(0, lerp(8, 32, Swash), Depth + Broken);
+float Lace = smoothstep(0.45, 0.85, 0.6 * S.Noise(P * 2.7 + T * 0.08) + 0.4 * S.Noise(P * 8.3 - T * 0.12));
+Foam = 0.8 * saturate(Edge * lerp(0.3, 1, Lace)) * smoothstep(1, 0.2, Pixel);
+
+// GGX alpha: a calm sea's, widened by the slopes of the waves too fine to draw.
+float Alpha = sqrt(0.0025 * 0.0025 + Lost);
+Roughness = lerp(min(sqrt(Alpha), 0.28), 0.55, Foam);
+Grad *= 1 - Foam;
+return normalize(float3(-Grad, 1));
+)");
+
+	/** Single-layer water: wind waves, depth and shore foam. */
 	UMaterial* MakeWaterMaterial()
 	{
 		UMaterial* M = NewAsset<UMaterial>(FString(Root) / TEXT("Materials"), TEXT("M_Water"));
 		M->SetShadingModel(MSM_SingleLayerWater);
 		M->BlendMode = BLEND_Opaque;
 
+		auto* WP = Expr<UMaterialExpressionWorldPosition>(M, -800, 0);
+		auto* Time = Expr<UMaterialExpressionTime>(M, -800, 100);
+		auto* SceneDepth = Expr<UMaterialExpressionSceneDepthWithoutWater>(M, -800, 200);
+		auto* PixelDepth = Expr<UMaterialExpressionPixelDepth>(M, -800, 300);
+		auto* ToCamera = Expr<UMaterialExpressionCameraVectorWS>(M, -800, 400);
+		auto* Sea = Custom(M, -400, 100, WaterShader, CMOT_Float3,
+			{ TEXT("WorldPos"), TEXT("T"), TEXT("SceneDepth"), TEXT("PixelDepth"), TEXT("ToCamera") });
+		UMaterialExpression* const Inputs[] = { WP, Time, SceneDepth, PixelDepth, ToCamera };
+		for (int32 i = 0; i < UE_ARRAY_COUNT(Inputs); ++i)
+		{
+			Sea->Inputs[i].Input.Connect(0, Inputs[i]);
+		}
+		Sea->AdditionalOutputs.Add({ TEXT("Roughness"), CMOT_Float1 });
+		Sea->AdditionalOutputs.Add({ TEXT("Foam"), CMOT_Float1 });
+		Sea->RebuildOutputs();
+		UMaterialEditingLibrary::ConnectMaterialProperty(Sea, TEXT(""), MP_Normal);
+		UMaterialEditingLibrary::ConnectMaterialProperty(Sea, TEXT("Roughness"), MP_Roughness);
+
+		// Opacity is how much of the surface covers the water itself: foam does, and
+		// clear water lets the sea floor and the depths show.
 		auto* Color = Expr<UMaterialExpressionConstant3Vector>(M, -400, -200);
-		Color->Constant = FLinearColor(0.02f, 0.08f, 0.1f);
+		Color->Constant = FLinearColor(0.8f, 0.82f, 0.8f);
 		UMaterialEditingLibrary::ConnectMaterialProperty(Color, TEXT(""), MP_BaseColor);
-		auto* Rough = Expr<UMaterialExpressionConstant>(M, -400, -50);
-		Rough->R = 0.04f;
-		UMaterialEditingLibrary::ConnectMaterialProperty(Rough, TEXT(""), MP_Roughness);
-
-		auto* WP = Expr<UMaterialExpressionWorldPosition>(M, -800, 100);
-		auto* Time = Expr<UMaterialExpressionTime>(M, -800, 250);
-		auto* Waves = Custom(M, -400, 100,
-			TEXT("float2 p = WorldPos.xy * 0.001;\n")
-			TEXT("float2 g = 0;\n")
-			TEXT("float2 dirs[4] = { float2(1, 0.3), float2(-0.4, 1), float2(0.7, -0.8), float2(-1, -0.2) };\n")
-			TEXT("float freqs[4] = { 1.3, 2.1, 3.7, 6.3 };\n")
-			TEXT("for (int i = 0; i < 4; i++) {\n")
-			TEXT("  float2 d = normalize(dirs[i]);\n")
-			TEXT("  float ph = dot(p, d) * freqs[i] * 6.2831 + T * (0.6 + 0.3 * i);\n")
-			TEXT("  g += d * cos(ph) * (0.12 / (1 + i));\n")
-			TEXT("}\n")
-			TEXT("return normalize(float3(-g, 1));"),
-			CMOT_Float3, { TEXT("WorldPos"), TEXT("T") });
-		Waves->Inputs[0].Input.Connect(0, WP);
-		Waves->Inputs[1].Input.Connect(0, Time);
-		UMaterialEditingLibrary::ConnectMaterialProperty(Waves, TEXT(""), MP_Normal);
-
-		// Opacity is how much of the surface covers the water itself; at the default of
-		// one nothing under the sea shows, however shallow.
-		auto* Cover = Expr<UMaterialExpressionConstant>(M, -400, 50);
-		Cover->R = 0.f;
-		UMaterialEditingLibrary::ConnectMaterialProperty(Cover, TEXT(""), MP_Opacity);
+		UMaterialEditingLibrary::ConnectMaterialProperty(Sea, TEXT("Foam"), MP_Opacity);
 
 		auto* Out = Expr<UMaterialExpressionSingleLayerWaterMaterialOutput>(M, 0, 300);
 		auto* Scatter = Expr<UMaterialExpressionConstant3Vector>(M, -400, 400);
 		// Per centimetre: clear enough in the shallows for the beach to fade into the
-		// sea, as the game's coast does, and opaque a few metres down.
-		Scatter->Constant = FLinearColor(0.0008f, 0.0025f, 0.002f);
+		// sea, and opaque a few metres down.
+		Scatter->Constant = FLinearColor(0.0003f, 0.0015f, 0.0018f);
 		auto* Absorb = Expr<UMaterialExpressionConstant3Vector>(M, -400, 550);
-		Absorb->Constant = FLinearColor(0.012f, 0.0035f, 0.0022f);
+		Absorb->Constant = FLinearColor(0.016f, 0.0040f, 0.0028f);
 		Out->ScatteringCoefficients.Connect(0, Scatter);
 		Out->AbsorptionCoefficients.Connect(0, Absorb);
 		UMaterialEditingLibrary::RecompileMaterial(M);
