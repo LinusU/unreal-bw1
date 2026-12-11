@@ -448,8 +448,18 @@ void ABW1World::ApplyEffects(TConstArrayView<FBW1EntityRaw> Entities)
 		{
 			Color = FLinearColor(0.55f, 0.75f, 1.f); // silver
 		}
-		else if (Mesh && Mesh->GetName().Contains(TEXT("temple")))
+		else if (Mesh && Mesh->GetName().Contains(TEXT("temple")) && !Mesh->GetName().Contains(TEXT("SCAFFOLD")))
 		{
+			// Only once it is built.
+			if (E.Cut < 1.f)
+			{
+				TObjectPtr<ABW1Effect> Unbuilt;
+				if (Effects.RemoveAndCopyValue(E.Id, Unbuilt) && Unbuilt)
+				{
+					Unbuilt->Destroy();
+				}
+				continue;
+			}
 			// The beam rises from the top of the temple. Every temple gets the first
 			// player's red: the game's owner colour is not read yet.
 			Kind = EBW1Effect::Beam;
