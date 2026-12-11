@@ -258,7 +258,7 @@ void ABW1Sky::Apply()
 	const float Night = 1.f - FMath::SmoothStep(SunAt::NightEnd, SunAt::DuskStart, Elevation);
 	// From one named height of the sun to the next.
 	const TPair<float, float> Stops[] = {
-		{ SunAt::NightEnd, NightExposure }, { -6.f, TwilightExposure }, { 0.f, DuskExposure }, { SunAt::DayStart, GoldenExposure }, { 30.f, 0.f } };
+		{ SunAt::NightEnd, NightExposure }, { -6.f, TwilightExposure }, { 0.f, DuskExposure }, { SunAt::DuskEnd, DuskExposure }, { SunAt::DayStart, GoldenExposure }, { 45.f, 0.f } };
 	Exposure = Stops[0].Value;
 	for (int32 i = 1; i < UE_ARRAY_COUNT(Stops); ++i)
 	{

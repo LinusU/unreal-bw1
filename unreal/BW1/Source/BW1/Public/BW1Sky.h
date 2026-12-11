@@ -92,13 +92,14 @@ public:
 	/**
 	 * Stops of exposure added over the day's, as an eye opens to less light: when the
 	 * game's sky turns from day, with the sun on the horizon, in the twilight after
-	 * it, and at night.
+	 * it, and at night. The game lights its whole day alike, so flat ground under a
+	 * low sun, which gets little of its light, is still to look as bright.
 	 */
 	UPROPERTY(EditAnywhere, Config, Category = "Black & White|Light")
-	float GoldenExposure = 0.5f;
+	float GoldenExposure = 2.f;
 
 	UPROPERTY(EditAnywhere, Config, Category = "Black & White|Light")
-	float DuskExposure = 2.9f;
+	float DuskExposure = 1.3f;
 
 	UPROPERTY(EditAnywhere, Config, Category = "Black & White|Light")
 	float TwilightExposure = 4.8f;
