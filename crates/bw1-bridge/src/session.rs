@@ -82,7 +82,7 @@ impl Session {
         let state = dd.call("state", json!({}))?;
         let mut reader = Reader::default();
         if let Some(path) = &cfg.meshes {
-            reader.signatures = load_signatures(path).with_context(|| format!("reading {}", path.display()))?;
+            (reader.signatures, reader.scaffolds) = load_signatures(path).with_context(|| format!("reading {}", path.display()))?;
         }
         Ok(Self {
             dd,
@@ -199,20 +199,28 @@ pub struct Frame {
     pub rgba: Vec<u8>,
 }
 
-/// Signature → index for the meshes outside the pack (first one wins).
-fn load_signatures(path: &std::path::Path) -> Result<std::collections::HashMap<String, i32>> {
+/// Signature → index for the meshes outside the pack (first one wins), and each
+/// building's scaffolding.
+type Signatures = (std::collections::HashMap<String, i32>, std::collections::HashMap<i32, i32>);
+fn load_signatures(path: &std::path::Path) -> Result<Signatures> {
     #[derive(serde::Deserialize)]
     struct Entry {
         index: i32,
         #[serde(default)]
         signature: String,
+        #[serde(default)]
+        scaffold: Option<i32>,
     }
     let entries: Vec<Entry> = serde_json::from_slice(&std::fs::read(path)?)?;
     let mut map = std::collections::HashMap::new();
+    let mut scaffolds = std::collections::HashMap::new();
     for e in entries {
+        if let Some(s) = e.scaffold {
+            scaffolds.insert(e.index, s);
+        }
         if e.index >= 1000 && !e.signature.is_empty() {
             map.entry(e.signature).or_insert(e.index);
         }
     }
-    Ok(map)
+    Ok((map, scaffolds))
 }

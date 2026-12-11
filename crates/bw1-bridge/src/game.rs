@@ -113,7 +113,12 @@ const DESIRE_INFO_THRESHOLD: u32 = 0x14;
 const OBJ_INFO: usize = 0x28;
 const OBJ_SERIAL: usize = 0x3C;
 const OBJ_3D: usize = 0x40;
-const OBJ_SIZE: usize = 0x54;
+const OBJ_SIZE: usize = 0x60;
+/// How far a building is built, 0 to 1 (`MultiMapFixed::GetPercentBuilt`).
+const OBJ_BUILT: usize = 0x5C;
+/// Scaffolding shows until the building is this far built (the game shrinks it
+/// away from 0.8 to 1).
+const SCAFFOLD_UNTIL: f32 = 0.9;
 // GObjectInfo
 const INFO_TYPE: usize = 0x10;
 const INFO_NAME: usize = 0x18;
@@ -237,6 +242,8 @@ pub struct Reader {
     /// [`bw1_formats::l3d::Mesh::signature`] → mesh index, for meshes the game loads
     /// from their own files (temple, creatures, intro family).
     pub signatures: HashMap<String, i32>,
+    /// A building's mesh → its scaffolding's, shown while it is built.
+    pub scaffolds: HashMap<i32, i32>,
     info_cache: HashMap<u32, (u32, String)>,
     pub names: HashMap<u32, String>,
     /// The hand's mesh in its bones' spaces.
@@ -483,6 +490,13 @@ impl Reader {
                     p.id = o;
                     posed.push(p);
                     is_posed = true;
+                }
+            }
+            if let Some(&scaffold) = self.scaffolds.get(&mesh) {
+                let built = obj_mem.u32(o + OBJ_BUILT as u32).map_or(1.0, f32::from_bits);
+                if (0.0..SCAFFOLD_UNTIL).contains(&built) {
+                    // Its own id: objects are 4-aligned, so this is no other's.
+                    out.push(Entity { id: o | 1, serial: 0, mesh: scaffold, mesh_ptr: 0, matrix, object_type, morph: false, sink, posed: false });
                 }
             }
             out.push(Entity { id: o, serial: obj_mem.u32(o + OBJ_SERIAL as u32).unwrap_or(0), mesh, mesh_ptr, matrix, object_type, morph, sink, posed: is_posed });
