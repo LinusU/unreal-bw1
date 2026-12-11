@@ -119,7 +119,7 @@ shader. `-Terrain=<dir>` reads the ground materials from elsewhere.
 The game draws a tree as a few flat cards: upright ones crossed in its trunk, with
 the tree painted from the side, and some lying in its crown, with the crown
 painted from above. The renderer keeps the cards and what is painted on them, and
-changes how they are lit.
+changes how they are lit and filled out.
 
 - `M_Tree` (written by `BW1Import`) lights a card as the crown it stands for, not
   as the flat thing it is. A point's normal is that of a ball around the crown,
@@ -135,6 +135,11 @@ changes how they are lit.
 - A card seen edge-on is a line, so it thins out to nothing before that. Leaves
   let light through, the underside of a crown is in its own shade, and each tree
   has its own green.
+- Broadleaf trees and bushes get tufts of leaves around the crown: a score of
+  small cards that turn to face the camera, drawn with the crown as painted from
+  above. They give the crown a surface that is in front of the cards from
+  wherever it is seen. Conifers, palms and hedges keep to their cards, whose
+  tiers and fronds tufts would blur.
 
 The game's tree textures are 256² for a whole atlas of trees. The import uses a
 texture in `local/export/meshes/hd/` in place of the one of the same name next to

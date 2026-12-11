@@ -52,6 +52,7 @@
 #include "Materials/MaterialExpressionTransform.h"
 #include "Materials/MaterialExpressionTransformPosition.h"
 #include "Materials/MaterialExpressionVectorParameter.h"
+#include "Materials/MaterialExpressionVertexColor.h"
 #include "Materials/MaterialExpressionWorldPosition.h"
 #include "Materials/MaterialInstanceConstant.h"
 #include "Materials/MaterialParameterCollection.h"
@@ -341,6 +342,8 @@ namespace BW1Import
 		FVector3f Size = FVector3f::OneVector;
 		/** The height its shadow is cast from: the underside of the crown. */
 		float Skirt = 0.f;
+		/** The crown in slices from its underside up: the middle of each, and in W how far its leaves reach from there. */
+		TArray<FVector4f> Slices;
 	};
 
 	/** How far a tree's shadow may be moved from where its cards stand. */
@@ -453,12 +456,14 @@ namespace BW1Import
 			TEXT("float b = frac(a * 7.31 + 0.37);\n")
 			TEXT("float3 own = lerp(float3(0.90, 1.0, 0.92), float3(1.12, 1.0, 0.80), a) * lerp(0.86, 1.1, b);\n")
 			TEXT("float shade = lerp(0.6, 1.0, smoothstep(-0.8, 0.25, Place.z));\n")
-			TEXT("return Leaf.rgb * Tint.rgb * own * shade;"),
-			CMOT_Float3, { TEXT("Leaf"), TEXT("Tint"), TEXT("Foot"), TEXT("Place") });
+			TEXT("return Leaf.rgb * Tint.rgb * own * shade * Tuft.r;"),
+			CMOT_Float3, { TEXT("Leaf"), TEXT("Tint"), TEXT("Foot"), TEXT("Place"), TEXT("Tuft") });
 		Colour->Inputs[0].Input.Connect(0, Tex);
 		Colour->Inputs[1].Input.Connect(0, Tint);
 		Colour->Inputs[2].Input.Connect(0, Foot);
 		Colour->Inputs[3].Input.Connect(0, Place);
+		// A tuft's own brightness; a card's vertices are white.
+		Colour->Inputs[4].Input.Connect(0, Expr<UMaterialExpressionVertexColor>(M, -1300, 1350));
 		UMaterialEditingLibrary::ConnectMaterialProperty(Colour, TEXT(""), MP_BaseColor);
 		auto* Through = Custom(M, 200, 150, TEXT("return Colour * float3(0.85, 1.0, 0.45);"), CMOT_Float3, { TEXT("Colour") });
 		Through->Inputs[0].Input.Connect(0, Colour);
@@ -501,20 +506,28 @@ namespace BW1Import
 		Light->Collection = SkyParameters;
 		Light->ParameterName = ABW1Sky::ShadowLightParameter;
 		Light->ParameterId = SkyParameters->GetParameterId(ABW1Sky::ShadowLightParameter);
+		// A tuft's four corners are all at its middle, and move out from there across
+		// the line of sight: for the shadow that is the light's, so it faces the light.
+		auto* Corner = Expr<UMaterialExpressionTextureCoordinate>(M, -1300, 2000);
+		Corner->CoordinateIndex = 1;
+		auto* Spread = Custom(M, -700, 1450,
+			TEXT("return (ResolvedView.ViewRight * Corner.x + ResolvedView.ViewUp * Corner.y) * length(Up);"),
+			CMOT_Float3, { TEXT("Corner"), TEXT("Up") });
+		Spread->Inputs[0].Input.Connect(0, Corner);
+		Spread->Inputs[1].Input.Connect(0, Up);
 		auto* Slide = Custom(M, -700, 1600,
 			FString::Printf(
-				TEXT("float above = (Local.z - Skirt) * length(Up);\n")
-				TEXT("if (above <= 0 || Light.z <= 0.02) return float3(0, 0, 0);\n")
-				TEXT("return -Light.xyz * min(%.2f * above / max(Light.z, 0.2), %.1f);"), 1.f - TreeShadowDepth, TreeShadowReach),
-			CMOT_Float3, { TEXT("Local"), TEXT("Skirt"), TEXT("Up"), TEXT("Light") });
+				TEXT("float above = (Local.z - Skirt) * length(Up) + Spread.z;\n")
+				TEXT("if (above <= 0 || Light.z <= 0.02) return Spread;\n")
+				TEXT("return Spread - Light.xyz * min(%.2f * above / max(Light.z, 0.2), %.1f);"), 1.f - TreeShadowDepth, TreeShadowReach),
+			CMOT_Float3, { TEXT("Local"), TEXT("Skirt"), TEXT("Up"), TEXT("Light"), TEXT("Spread") });
 		Slide->Inputs[0].Input.Connect(0, VertexLocal);
 		Slide->Inputs[1].Input.Connect(0, Skirt);
 		Slide->Inputs[2].Input.Connect(0, Up);
 		Slide->Inputs[3].Input.Connect(0, Light);
-		auto* Still = Expr<UMaterialExpressionConstant3Vector>(M, -700, 1450);
-		Still->Constant = FLinearColor(0.f, 0.f, 0.f);
+		Slide->Inputs[4].Input.Connect(0, Spread);
 		auto* Offset = Expr<UMaterialExpressionShadowReplace>(M, -350, 1500);
-		Offset->Default.Connect(0, Still);
+		Offset->Default.Connect(0, Spread);
 		Offset->Shadow.Connect(0, Slide);
 		UMaterialEditingLibrary::ConnectMaterialProperty(Offset, TEXT(""), MP_WorldPositionOffset);
 
@@ -2018,6 +2031,23 @@ return float4(Light * Tint, 1 - Through);
 		return false;
 	}
 
+	/**
+	 * The trees whose crown is one rounded mass of leaves, which tufts can be put
+	 * around. A conifer is not: its cards show tiers of branches, and tufts blur them.
+	 */
+	bool HasRoundCrown(const FString& MeshName)
+	{
+		static const TCHAR* const Kinds[] = { TEXT("T_BEECH"), TEXT("T_BIRCH"), TEXT("T_BUSH"), TEXT("T_OAK"), TEXT("T_OLIVE") };
+		for (const TCHAR* Kind : Kinds)
+		{
+			if (MeshName.StartsWith(Kind))
+			{
+				return true;
+			}
+		}
+		return false;
+	}
+
 	struct FTreeTriangle
 	{
 		FVector3f Position[3];
@@ -2176,11 +2206,30 @@ return float4(Light * Tint, 1 - Through);
 		}
 		const float Under = Top * First / Bins;
 		FBox3f Crown(ForceInit);
+		FVector3f Middle[Bins] = {};
+		int32 Count[Bins] = {};
 		for (const FVector3f& P : Leaves)
 		{
 			if (P.Z >= Under)
 			{
 				Crown += P;
+			}
+			const int32 Bin = FMath::Clamp(int32(P.Z / FMath::Max(Top, 1.f) * Bins), 0, Bins - 1);
+			Middle[Bin] += P;
+			++Count[Bin];
+		}
+		// A leaning tree's crown is not over its foot, so each slice has its own middle.
+		float Out[Bins] = {};
+		for (const FVector3f& P : Leaves)
+		{
+			const int32 Bin = FMath::Clamp(int32(P.Z / FMath::Max(Top, 1.f) * Bins), 0, Bins - 1);
+			Out[Bin] = FMath::Max(Out[Bin], FVector2f(P.X - Middle[Bin].X / Count[Bin], P.Y - Middle[Bin].Y / Count[Bin]).Size());
+		}
+		for (int32 Bin = First; Bin < Bins; ++Bin)
+		{
+			if (Count[Bin] > 0)
+			{
+				Shape.Slices.Add(FVector4f(Middle[Bin].X / Count[Bin], Middle[Bin].Y / Count[Bin], Top * (Bin + 0.5f) / Bins, Out[Bin]));
 			}
 		}
 		Shape.Centre = Crown.GetCenter();
@@ -2188,6 +2237,63 @@ return float4(Light * Tint, 1 - Through);
 		// A bush is all crown, but a shadow cast from the ground would sink into a slope.
 		Shape.Skirt = FMath::Max(Under, 0.2f * Top);
 		return Shape;
+	}
+
+	/** A tuft of leaves that turns to face whoever looks at it. */
+	struct FLeafTuft
+	{
+		FVector3f At;
+		/** Half its width. */
+		float Size;
+		/** How far it is turned about the line of sight, and how bright it is. */
+		float Turn;
+		float Shade;
+	};
+
+	/**
+	 * A crown drawn as a few cards is as flat as they are. Tufts of leaves around
+	 * it, each facing the camera, give it a surface that is in front of the cards
+	 * from wherever it is seen: more of them where the crown is wide, none at its
+	 * underside, which is the trunk's.
+	 */
+	TArray<FLeafTuft> PlaceLeafTufts(const FTreeShape& Shape, int32 Seed)
+	{
+		TArray<FLeafTuft> Tufts;
+		float Widest = 0.f, Girth = 0.f;
+		for (const FVector4f& Slice : Shape.Slices)
+		{
+			Widest = FMath::Max(Widest, Slice.W);
+			Girth += Slice.W;
+		}
+		if (Shape.Slices.Num() < 3 || Widest <= 0.f)
+		{
+			return Tufts;
+		}
+		FRandomStream Random(Seed);
+		const int32 Count = FMath::Clamp(FMath::RoundToInt32(10.f + Widest / 40.f), 10, 22);
+		for (int32 i = 0; i < Count; ++i)
+		{
+			// The same share of the crown's girth lies between one tuft and the next.
+			float Along = Girth * (i + Random.FRandRange(0.2f, 0.8f)) / Count;
+			int32 At = 0;
+			while (At < Shape.Slices.Num() - 1 && Along > Shape.Slices[At].W)
+			{
+				Along -= Shape.Slices[At++].W;
+			}
+			const FVector4f& Slice = Shape.Slices[At];
+			// Each a golden angle on from the last, which never lines them up.
+			const float Angle = i * 2.39996f + Random.FRandRange(-0.3f, 0.3f);
+			const float Reach = FMath::Max(Slice.W, 0.3f * Widest);
+			FLeafTuft& Tuft = Tufts.AddDefaulted_GetRef();
+			Tuft.Size = 0.4f * Reach * Random.FRandRange(0.85f, 1.15f);
+			// Its far edge is where the crown ends, and its lower edge not far under the crown.
+			const float Out = FMath::Max(Slice.W - Tuft.Size, 0.f);
+			const float Height = FMath::Max(Slice.Z + Random.FRandRange(-0.2f, 0.2f) * Tuft.Size, Shape.Slices[0].Z + 0.5f * Tuft.Size);
+			Tuft.At = FVector3f(Slice.X + Out * FMath::Cos(Angle), Slice.Y + Out * FMath::Sin(Angle), Height);
+			Tuft.Turn = Random.FRandRange(0.f, UE_TWO_PI);
+			Tuft.Shade = Random.FRandRange(0.82f, 1.08f);
+		}
+		return Tufts;
 	}
 
 	struct FMaterialKey
@@ -2326,7 +2432,9 @@ return float4(Light * Tint, 1 - Through);
 			TVertexAttributesRef<FVector3f> Positions = Attrs.GetVertexPositions();
 			TVertexInstanceAttributesRef<FVector3f> Normals = Attrs.GetVertexInstanceNormals();
 			TVertexInstanceAttributesRef<FVector2f> UVs = Attrs.GetVertexInstanceUVs();
-			UVs.SetNumChannels(1);
+			TVertexInstanceAttributesRef<FVector4f> Colors = Attrs.GetVertexInstanceColors();
+			// A tree's second channel is how far a tuft's corner is from its middle.
+			UVs.SetNumChannels(bTree ? 2 : 1);
 			TPolygonGroupAttributesRef<FName> SlotNames = Attrs.GetPolygonGroupMaterialSlotNames();
 
 			// One polygon group per material: the build gives the n-th group the n-th
@@ -2382,7 +2490,47 @@ return float4(Light * Tint, 1 - Through);
 					return Mats.IsValidIndex(Material) && Mats[Material]->AsObject()->TryGetStringField(TEXT("texture"), Texture)
 						? MeshPixels(Texture).Alpha(UV) : 1.f;
 				});
-				UE_LOG(LogBW1Import, Display, TEXT("Tree %s: crown at %s, size %s, skirt %.0f"), *MeshName, *Shape.Centre.ToString(), *Shape.Size.ToString(), Shape.Skirt);
+				// Tufts are drawn with the picture of the crown from above, which the
+				// cards that lie flat show: without those there is nothing to draw them with.
+				FBox2f Above(ForceInit);
+				int32 AboveMaterial = INDEX_NONE;
+				for (const FTreeTriangle& T : TreeTriangles)
+				{
+					const FVector3f Facing = ((T.Position[1] - T.Position[0]) ^ (T.Position[2] - T.Position[0])).GetSafeNormal();
+					if (FMath::Abs(Facing.Z) > 0.6f && (AboveMaterial == INDEX_NONE || AboveMaterial == T.Material))
+					{
+						AboveMaterial = T.Material;
+						Above += T.UV[0];
+						Above += T.UV[1];
+						Above += T.UV[2];
+					}
+				}
+				const TArray<FLeafTuft> Tufts = AboveMaterial != INDEX_NONE && HasRoundCrown(MeshName)
+					? PlaceLeafTufts(Shape, GetTypeHash(MeshName)) : TArray<FLeafTuft>();
+				for (const FLeafTuft& Tuft : Tufts)
+				{
+					const FVector3f Outwards = (Tuft.At - Shape.Centre).GetSafeNormal(UE_SMALL_NUMBER, FVector3f::ZAxisVector);
+					FVector3f Side, Along;
+					Outwards.FindBestAxisVectors(Side, Along);
+					float Sin, Cos;
+					FMath::SinCos(&Sin, &Cos, Tuft.Turn);
+					FVertexInstanceID Corners[4];
+					for (int32 Corner = 0; Corner < 4; ++Corner)
+					{
+						const FVector2f Unit(Corner == 0 || Corner == 3 ? -1.f : 1.f, Corner < 2 ? -1.f : 1.f);
+						const FVertexID Vid = MD.CreateVertex();
+						// Not quite all at the middle: a triangle without area has no tangents.
+						Positions[Vid] = Tuft.At + (Side * Unit.X + Along * Unit.Y) * 0.5f;
+						Corners[Corner] = MD.CreateVertexInstance(Vid);
+						Normals[Corners[Corner]] = Outwards;
+						UVs.Set(Corners[Corner], 0, FVector2f(Unit.X > 0.f ? Above.Max.X : Above.Min.X, Unit.Y > 0.f ? Above.Min.Y : Above.Max.Y));
+						UVs.Set(Corners[Corner], 1, FVector2f(Unit.X * Cos - Unit.Y * Sin, Unit.X * Sin + Unit.Y * Cos) * Tuft.Size);
+						Colors[Corners[Corner]] = FVector4f(Tuft.Shade, Tuft.Shade, Tuft.Shade, 1.f);
+					}
+					MD.CreateTriangle(Groups[uint32(AboveMaterial)], { Corners[0], Corners[1], Corners[2] });
+					MD.CreateTriangle(Groups[uint32(AboveMaterial)], { Corners[0], Corners[2], Corners[3] });
+				}
+				UE_LOG(LogBW1Import, Display, TEXT("Tree %s: crown at %s, size %s, skirt %.0f, %d tufts"), *MeshName, *Shape.Centre.ToString(), *Shape.Size.ToString(), Shape.Skirt, Tufts.Num());
 				for (int32 S = 0; S < SlotMaterials.Num(); ++S)
 				{
 					SlotMaterials[S] = TreeMaterial(Mats[S]->AsObject(), MeshName, S, Shape);
@@ -2402,6 +2550,8 @@ return float4(Light * Tint, 1 - Through);
 			Src.BuildSettings.bRecomputeTangents = true;
 			Src.BuildSettings.bGenerateLightmapUVs = false;
 			Src.BuildSettings.bBuildReversedIndexBuffer = false;
+			// A tuft is all but a point until the material spreads it.
+			Src.BuildSettings.bRemoveDegenerates = !bTree;
 			SM->CreateMeshDescription(0, MoveTemp(MD));
 			SM->CommitMeshDescription(0);
 			FMeshNaniteSettings Nanite = SM->GetNaniteSettings();
