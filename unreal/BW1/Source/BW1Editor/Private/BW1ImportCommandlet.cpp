@@ -29,6 +29,7 @@
 #include "Materials/MaterialExpressionMultiply.h"
 #include "Materials/MaterialExpressionCameraPositionWS.h"
 #include "Materials/MaterialExpressionCameraVectorWS.h"
+#include "Materials/MaterialExpressionCollectionParameter.h"
 #include "Materials/MaterialExpressionPerInstanceCustomData.h"
 #include "Materials/MaterialExpressionPerInstanceRandom.h"
 #include "Materials/MaterialExpressionPixelNormalWS.h"
@@ -36,6 +37,7 @@
 #include "Materials/MaterialExpressionVertexNormalWS.h"
 #include "Materials/MaterialExpressionPixelDepth.h"
 #include "Materials/MaterialExpressionSceneDepth.h"
+#include "Materials/MaterialExpressionShadowReplace.h"
 #include "Materials/MaterialExpressionSkyAtmosphereLightDirection.h"
 #include "Materials/MaterialExpressionTextureObject.h"
 #include "Materials/MaterialExpressionAdd.h"
@@ -47,10 +49,12 @@
 #include "Materials/MaterialExpressionTextureSampleParameter2D.h"
 #include "Materials/MaterialExpressionTextureObjectParameter.h"
 #include "Materials/MaterialExpressionTime.h"
+#include "Materials/MaterialExpressionTransform.h"
 #include "Materials/MaterialExpressionTransformPosition.h"
 #include "Materials/MaterialExpressionVectorParameter.h"
 #include "Materials/MaterialExpressionWorldPosition.h"
 #include "Materials/MaterialInstanceConstant.h"
+#include "Materials/MaterialParameterCollection.h"
 #include "MeshDescription.h"
 #include "Misc/FileHelper.h"
 #include "RenderingThread.h"
@@ -173,6 +177,9 @@ namespace BW1Import
 
 	enum class EObjectBlend { Opaque, Masked, Translucent, Additive };
 
+	/** The alpha below which a masked material draws nothing. */
+	const float CutOutAt = 0.4f;
+
 	/** The island's heights in cm, for materials that follow the terrain. */
 	struct FHeights
 	{
@@ -255,7 +262,7 @@ namespace BW1Import
 		M->TwoSided = Blend != EObjectBlend::Opaque;
 		M->bUsedWithInstancedStaticMeshes = true;
 		M->bUsedWithNanite = Blend == EObjectBlend::Opaque || Blend == EObjectBlend::Masked;
-		M->OpacityMaskClipValue = 0.4f;
+		M->OpacityMaskClipValue = CutOutAt;
 
 		auto* Tex = Expr<UMaterialExpressionTextureSampleParameter2D>(M, -700, 0);
 		Tex->ParameterName = TEXT("BaseTexture");
@@ -294,6 +301,215 @@ namespace BW1Import
 		{
 			FollowTerrain(M, *Follow);
 		}
+		UMaterialEditingLibrary::RecompileMaterial(M);
+		Save(M);
+		return M;
+	}
+
+	/** What the sky tells materials while the game runs: see ABW1Sky. */
+	UMaterialParameterCollection* MakeSkyParameters()
+	{
+		const FString Path = ABW1Sky::ParametersPath;
+		UMaterialParameterCollection* C = NewAsset<UMaterialParameterCollection>(FPaths::GetPath(Path), FPaths::GetBaseFilename(Path));
+		FCollectionVectorParameter Light;
+		Light.ParameterName = ABW1Sky::ShadowLightParameter;
+		// The same from one import to the next, so that materials keep finding it.
+		Light.Id = FGuid(0x42573153, 0x6B790000, 0, 1);
+		// High in the south-east, for looking at a tree in the editor.
+		Light.DefaultValue = FLinearColor(0.4f, 0.3f, 0.87f);
+		C->VectorParameters.Add(Light);
+		C->PostEditChange();
+		Save(C);
+		return C;
+	}
+
+	/**
+	 * What a tree's material needs to know of its shape, in the mesh's own space.
+	 * The crown is the ball of leaves that the cards stand for.
+	 */
+	struct FTreeShape
+	{
+		FVector3f Centre = FVector3f::ZeroVector;
+		FVector3f Size = FVector3f::OneVector;
+		/** The height its shadow is cast from: the underside of the crown. */
+		float Skirt = 0.f;
+	};
+
+	/** How far a tree's shadow may be moved from where its cards stand. */
+	const float TreeShadowReach = 3000.f;
+	/**
+	 * How much of its height a crown keeps as it casts its shadow. Quite flat, its
+	 * shadow on a rock face behind it has a ruler-straight top.
+	 */
+	const float TreeShadowDepth = 0.2f;
+
+	/**
+	 * Master material for trees. The game draws a tree as a few flat cards, and lit
+	 * as what they are they look it: each has one brightness, and shades the others.
+	 * So they are lit as the crown they stand for:
+	 *
+	 * - A point's normal is that of a ball around the crown, bulging towards whoever
+	 *   looks at the card. The light then falls off across the tree as a whole.
+	 * - The cards cast their shadow from under the crown, pressed all but flat there.
+	 *   The ground and the trunk get it, the leaves do not get each other's.
+	 * - A card seen edge-on is a line, so it thins out to nothing before that.
+	 * - Leaves let light through, and each tree has its own shade of green.
+	 */
+	UMaterial* MakeTreeMaterial(UMaterialParameterCollection* SkyParameters)
+	{
+		UMaterial* M = NewAsset<UMaterial>(FString(Root) / TEXT("Materials"), TEXT("M_Tree"));
+		M->BlendMode = BLEND_Masked;
+		M->TwoSided = true;
+		M->bUsedWithInstancedStaticMeshes = true;
+		M->OpacityMaskClipValue = CutOutAt;
+		M->SetShadingModel(MSM_TwoSidedFoliage);
+		M->bTangentSpaceNormal = false;
+		M->MaxWorldPositionOffsetDisplacement = TreeShadowReach;
+
+		auto* Tex = Expr<UMaterialExpressionTextureSampleParameter2D>(M, -1300, -200);
+		Tex->ParameterName = TEXT("BaseTexture");
+		Tex->Texture = LoadObject<UTexture2D>(nullptr, TEXT("/Engine/EngineResources/WhiteSquareTexture.WhiteSquareTexture"));
+		auto* Tint = Expr<UMaterialExpressionVectorParameter>(M, -1300, 50);
+		Tint->ParameterName = TEXT("Tint");
+		Tint->DefaultValue = FLinearColor::White;
+		auto* Centre = Expr<UMaterialExpressionVectorParameter>(M, -1300, 250);
+		Centre->ParameterName = TEXT("CrownCentre");
+		Centre->DefaultValue = FLinearColor(0.f, 0.f, 800.f);
+		auto* Size = Expr<UMaterialExpressionVectorParameter>(M, -1300, 450);
+		Size->ParameterName = TEXT("CrownSize");
+		Size->DefaultValue = FLinearColor(500.f, 500.f, 500.f);
+		auto* Skirt = Expr<UMaterialExpressionScalarParameter>(M, -1300, 650);
+		Skirt->ParameterName = TEXT("Skirt");
+		Skirt->DefaultValue = 300.f;
+
+		// Where the pixel is: in the world for its place in the crown, and from the
+		// camera for the lie of its card, which wants the precision.
+		auto* World = Expr<UMaterialExpressionWorldPosition>(M, -1300, 800);
+		auto* Local = Expr<UMaterialExpressionTransformPosition>(M, -1000, 800);
+		Local->TransformSourceType = TRANSFORMPOSSOURCE_World;
+		Local->TransformType = TRANSFORMPOSSOURCE_Instance;
+		Local->Input.Connect(0, World);
+		auto* Near = Expr<UMaterialExpressionWorldPosition>(M, -1300, 950);
+		Near->WorldPositionShaderOffset = WPT_CameraRelative;
+		auto* ToCamera = Expr<UMaterialExpressionCameraVectorWS>(M, -1300, 1100);
+
+		// The pixel's place in the crown: nothing at its centre, one at its surface.
+		// Below the crown is the trunk, which is lit from its side and not from under.
+		auto* Place = Custom(M, -700, 700,
+			TEXT("float3 d = (Local - Centre.xyz) / Size.xyz;\n")
+			TEXT("d.z = max(d.z, -0.3);\n")
+			TEXT("return d;"),
+			CMOT_Float3, { TEXT("Local"), TEXT("Centre"), TEXT("Size") });
+		Place->Inputs[0].Input.Connect(0, Local);
+		Place->Inputs[1].Input.Connect(0, Centre);
+		Place->Inputs[2].Input.Connect(0, Size);
+		auto* Out = Expr<UMaterialExpressionTransform>(M, -400, 700);
+		Out->TransformSourceType = TRANSFORMSOURCE_Instance;
+		Out->TransformType = TRANSFORM_World;
+		Out->Input.Connect(0, Place);
+
+		// The card's own normal, turned to the camera, and how squarely it is seen.
+		auto* Card = Custom(M, -700, 950,
+			TEXT("float3 n = cross(ddx(Near), ddy(Near));\n")
+			TEXT("float l = length(n);\n")
+			TEXT("n = l > 0 ? n / l : ToCamera;\n")
+			TEXT("float facing = dot(n, ToCamera);\n")
+			TEXT("return float4(facing < 0 ? -n : n, abs(facing));"),
+			CMOT_Float4, { TEXT("Near"), TEXT("ToCamera") });
+		Card->Inputs[0].Input.Connect(0, Near);
+		Card->Inputs[1].Input.Connect(0, ToCamera);
+
+		// A ball's normal where the card cuts it: outwards in the card, and towards
+		// the camera by what is left. A little up as well, since a crown is lit from above.
+		auto* Normal = Custom(M, -100, 800,
+			TEXT("float r = length(Place);\n")
+			TEXT("float3 out_ = r > 1e-3 ? Out / max(length(Out), 1e-3) * min(r, 1) : 0;\n")
+			TEXT("float3 n = out_ + Card.xyz * sqrt(saturate(1 - r * r)) + float3(0, 0, 0.25);\n")
+			TEXT("return normalize(n);"),
+			CMOT_Float3, { TEXT("Place"), TEXT("Out"), TEXT("Card") });
+		Normal->Inputs[0].Input.Connect(0, Place);
+		Normal->Inputs[1].Input.Connect(0, Out);
+		Normal->Inputs[2].Input.Connect(0, Card);
+		UMaterialEditingLibrary::ConnectMaterialProperty(Normal, TEXT(""), MP_Normal);
+
+		// Each tree its own green, from where it stands, and the underside of the
+		// crown in its own shade.
+		auto* Zero = Expr<UMaterialExpressionConstant3Vector>(M, -1300, 1250);
+		Zero->Constant = FLinearColor(0.f, 0.f, 0.f);
+		auto* Foot = Expr<UMaterialExpressionTransformPosition>(M, -1000, 1250);
+		Foot->TransformSourceType = TRANSFORMPOSSOURCE_Instance;
+		Foot->TransformType = TRANSFORMPOSSOURCE_World;
+		Foot->Input.Connect(0, Zero);
+		auto* Colour = Custom(M, -100, 0,
+			TEXT("float a = frac(sin(dot(floor(Foot.xy), float2(0.129898, 0.78233))) * 43758.5453);\n")
+			TEXT("float b = frac(a * 7.31 + 0.37);\n")
+			TEXT("float3 own = lerp(float3(0.90, 1.0, 0.92), float3(1.12, 1.0, 0.80), a) * lerp(0.86, 1.1, b);\n")
+			TEXT("float shade = lerp(0.6, 1.0, smoothstep(-0.8, 0.25, Place.z));\n")
+			TEXT("return Leaf.rgb * Tint.rgb * own * shade;"),
+			CMOT_Float3, { TEXT("Leaf"), TEXT("Tint"), TEXT("Foot"), TEXT("Place") });
+		Colour->Inputs[0].Input.Connect(0, Tex);
+		Colour->Inputs[1].Input.Connect(0, Tint);
+		Colour->Inputs[2].Input.Connect(0, Foot);
+		Colour->Inputs[3].Input.Connect(0, Place);
+		UMaterialEditingLibrary::ConnectMaterialProperty(Colour, TEXT(""), MP_BaseColor);
+		auto* Through = Custom(M, 200, 150, TEXT("return Colour * float3(0.85, 1.0, 0.45);"), CMOT_Float3, { TEXT("Colour") });
+		Through->Inputs[0].Input.Connect(0, Colour);
+		UMaterialEditingLibrary::ConnectMaterialProperty(Through, TEXT(""), MP_SubsurfaceColor);
+		auto* Rough = Expr<UMaterialExpressionConstant>(M, 200, 300);
+		Rough->R = 0.8f;
+		UMaterialEditingLibrary::ConnectMaterialProperty(Rough, TEXT(""), MP_Roughness);
+		auto* Specular = Expr<UMaterialExpressionConstant>(M, 200, 380);
+		Specular->R = 0.2f;
+		UMaterialEditingLibrary::ConnectMaterialProperty(Specular, TEXT(""), MP_Specular);
+
+		// Thinned out by a pattern that changes every frame, which the anti-aliasing
+		// turns into a fade. The shadow keeps the whole card: the light sees it its own way.
+		auto* Seen = Custom(M, -100, -300,
+			TEXT("float keep = smoothstep(0.1, 0.42, Card.w);\n")
+			TEXT("float n = InterleavedGradientNoise(Parameters.SvPosition.xy, View.StateFrameIndexMod8);\n")
+			TEXT("return keep > n ? Alpha : 0;"),
+			CMOT_Float1, { TEXT("Alpha"), TEXT("Card") });
+		Seen->Inputs[0].Input.Connect(4, Tex);
+		Seen->Inputs[1].Input.Connect(0, Card);
+		auto* Mask = Expr<UMaterialExpressionShadowReplace>(M, 200, -300);
+		Mask->Default.Connect(0, Seen);
+		Mask->Shadow.Connect(4, Tex);
+		UMaterialEditingLibrary::ConnectMaterialProperty(Mask, TEXT(""), MP_OpacityMask);
+
+		// For the shadow, everything above the skirt slides down the light towards it.
+		auto* Vertex = Expr<UMaterialExpressionWorldPosition>(M, -1300, 1500);
+		Vertex->WorldPositionShaderOffset = WPT_ExcludeAllShaderOffsets;
+		auto* VertexLocal = Expr<UMaterialExpressionTransformPosition>(M, -1000, 1500);
+		VertexLocal->TransformSourceType = TRANSFORMPOSSOURCE_World;
+		VertexLocal->TransformType = TRANSFORMPOSSOURCE_Instance;
+		VertexLocal->Input.Connect(0, Vertex);
+		auto* UpLocal = Expr<UMaterialExpressionConstant3Vector>(M, -1300, 1650);
+		UpLocal->Constant = FLinearColor(0.f, 0.f, 1.f);
+		auto* Up = Expr<UMaterialExpressionTransform>(M, -1000, 1650);
+		Up->TransformSourceType = TRANSFORMSOURCE_Instance;
+		Up->TransformType = TRANSFORM_World;
+		Up->Input.Connect(0, UpLocal);
+		auto* Light = Expr<UMaterialExpressionCollectionParameter>(M, -1300, 1800);
+		Light->Collection = SkyParameters;
+		Light->ParameterName = ABW1Sky::ShadowLightParameter;
+		Light->ParameterId = SkyParameters->GetParameterId(ABW1Sky::ShadowLightParameter);
+		auto* Slide = Custom(M, -700, 1600,
+			FString::Printf(
+				TEXT("float above = (Local.z - Skirt) * length(Up);\n")
+				TEXT("if (above <= 0 || Light.z <= 0.02) return float3(0, 0, 0);\n")
+				TEXT("return -Light.xyz * min(%.2f * above / max(Light.z, 0.2), %.1f);"), 1.f - TreeShadowDepth, TreeShadowReach),
+			CMOT_Float3, { TEXT("Local"), TEXT("Skirt"), TEXT("Up"), TEXT("Light") });
+		Slide->Inputs[0].Input.Connect(0, VertexLocal);
+		Slide->Inputs[1].Input.Connect(0, Skirt);
+		Slide->Inputs[2].Input.Connect(0, Up);
+		Slide->Inputs[3].Input.Connect(0, Light);
+		auto* Still = Expr<UMaterialExpressionConstant3Vector>(M, -700, 1450);
+		Still->Constant = FLinearColor(0.f, 0.f, 0.f);
+		auto* Offset = Expr<UMaterialExpressionShadowReplace>(M, -350, 1500);
+		Offset->Default.Connect(0, Still);
+		Offset->Shadow.Connect(0, Slide);
+		UMaterialEditingLibrary::ConnectMaterialProperty(Offset, TEXT(""), MP_WorldPositionOffset);
+
 		UMaterialEditingLibrary::RecompileMaterial(M);
 		Save(M);
 		return M;
@@ -1779,6 +1995,193 @@ return float4(Light * Tint, 1 - Through);
 		return M;
 	}
 
+	/** The trees, bushes and hedges among the game's meshes. */
+	bool IsTree(const FString& MeshName)
+	{
+		static const TCHAR* const Kinds[] = { TEXT("T_COPSE"), TEXT("T_BEECH"), TEXT("T_BIRCH"), TEXT("T_BUSH"), TEXT("T_CEDAR"), TEXT("T_CONIFER"),
+			TEXT("T_CYPRESS"), TEXT("T_HEDGE"), TEXT("T_OAK"), TEXT("T_OLIVE"), TEXT("T_PALM"), TEXT("T_PINE") };
+		for (const TCHAR* Kind : Kinds)
+		{
+			if (MeshName.StartsWith(Kind))
+			{
+				return true;
+			}
+		}
+		return false;
+	}
+
+	struct FTreeTriangle
+	{
+		FVector3f Position[3];
+		FVector2f UV[3];
+		int32 Material = 0;
+	};
+
+	/** A run of triangles of an exported mesh that share a material. */
+	struct FMeshSection
+	{
+		uint32 Material = 0;
+		TArray<float> Positions, Normals, UVs;
+		TArray<uint32> Indices;
+
+		uint32 NumVertices() const { return Positions.Num() / 3; }
+		FVector3f Position(uint32 V) const { return FVector3f(Positions[V * 3], Positions[V * 3 + 1], Positions[V * 3 + 2]); }
+		FVector2f UV(uint32 V) const { return FVector2f(UVs[V * 2], UVs[V * 2 + 1]); }
+		/** Whether three indices name a triangle: the game's meshes hold some that do not. */
+		bool IsTriangle(uint32 A, uint32 B, uint32 C) const
+		{
+			return A < NumVertices() && B < NumVertices() && C < NumVertices() && A != B && B != C && A != C;
+		}
+	};
+
+	/** Read a mesh as `bw1 export-meshes` wrote it. */
+	bool LoadMeshSections(const FString& File, TArray<FMeshSection>& Sections)
+	{
+		TArray<uint8> Data;
+		if (!FFileHelper::LoadFileToArray(Data, *File) || Data.Num() < 8 || FMemory::Memcmp(Data.GetData(), "BWM1", 4) != 0)
+		{
+			UE_LOG(LogBW1Import, Error, TEXT("Bad mesh file %s"), *File);
+			return false;
+		}
+		int64 Off = 4;
+		auto Read = [&](void* Out, int64 Bytes)
+		{
+			if (Off + Bytes > Data.Num())
+			{
+				return false;
+			}
+			FMemory::Memcpy(Out, Data.GetData() + Off, Bytes);
+			Off += Bytes;
+			return true;
+		};
+		uint32 SectionCount = 0;
+		Read(&SectionCount, 4);
+		for (uint32 S = 0; S < SectionCount; ++S)
+		{
+			FMeshSection& Section = Sections.AddDefaulted_GetRef();
+			uint32 NumV = 0, NumI = 0;
+			if (!Read(&Section.Material, 4) || !Read(&NumV, 4) || !Read(&NumI, 4) || 32 * int64(NumV) + 4 * int64(NumI) > Data.Num() - Off)
+			{
+				UE_LOG(LogBW1Import, Error, TEXT("Mesh file %s is cut short"), *File);
+				return false;
+			}
+			Section.Positions.SetNumUninitialized(NumV * 3);
+			Section.Normals.SetNumUninitialized(NumV * 3);
+			Section.UVs.SetNumUninitialized(NumV * 2);
+			Section.Indices.SetNumUninitialized(NumI);
+			Read(Section.Positions.GetData(), 12 * int64(NumV));
+			Read(Section.Normals.GetData(), 12 * int64(NumV));
+			Read(Section.UVs.GetData(), 8 * int64(NumV));
+			Read(Section.Indices.GetData(), 4 * int64(NumI));
+		}
+		return true;
+	}
+
+	/** A mesh's triangles one by one, for measuring it. */
+	TArray<FTreeTriangle> TrianglesOf(const TArray<FMeshSection>& Sections)
+	{
+		TArray<FTreeTriangle> Triangles;
+		for (const FMeshSection& Section : Sections)
+		{
+			for (int32 K = 0; K + 2 < Section.Indices.Num(); K += 3)
+			{
+				const uint32 Corners[3] = { Section.Indices[K], Section.Indices[K + 1], Section.Indices[K + 2] };
+				if (!Section.IsTriangle(Corners[0], Corners[1], Corners[2]))
+				{
+					continue;
+				}
+				FTreeTriangle& Triangle = Triangles.AddDefaulted_GetRef();
+				Triangle.Material = int32(Section.Material);
+				for (int32 Corner = 0; Corner < 3; ++Corner)
+				{
+					Triangle.Position[Corner] = Section.Position(Corners[Corner]);
+					Triangle.UV[Corner] = Section.UV(Corners[Corner]);
+				}
+			}
+		}
+		return Triangles;
+	}
+
+	/** A decoded image, for looking up what a card shows. */
+	struct FPixels
+	{
+		TArray<uint8> Bgra;
+		int32 Width = 0, Height = 0;
+
+		float Alpha(FVector2f UV) const
+		{
+			if (Width <= 0 || Height <= 0)
+			{
+				return 1.f;
+			}
+			const int32 X = FMath::Clamp(int32(FMath::Frac(UV.X) * Width), 0, Width - 1);
+			const int32 Y = FMath::Clamp(int32(FMath::Frac(UV.Y) * Height), 0, Height - 1);
+			return Bgra[(Y * Width + X) * 4 + 3] / 255.f;
+		}
+	};
+
+	/**
+	 * Find a tree's crown from what its cards show: the texels that are drawn, placed
+	 * where their card puts them. The crown starts where the tree first widens.
+	 */
+	FTreeShape MeasureTree(const TArray<FTreeTriangle>& Triangles, TFunctionRef<float(int32, FVector2f)> Alpha)
+	{
+		TArray<FVector3f> Leaves;
+		const int32 Steps = 24;
+		for (const FTreeTriangle& T : Triangles)
+		{
+			for (int32 i = 0; i < Steps; ++i)
+			{
+				for (int32 j = 0; i + j < Steps; ++j)
+				{
+					const float A = (i + 0.33f) / Steps, B = (j + 0.33f) / Steps, C = 1.f - A - B;
+					if (Alpha(T.Material, T.UV[0] * A + T.UV[1] * B + T.UV[2] * C) >= CutOutAt)
+					{
+						Leaves.Add(T.Position[0] * A + T.Position[1] * B + T.Position[2] * C);
+					}
+				}
+			}
+		}
+		FTreeShape Shape;
+		if (Leaves.IsEmpty())
+		{
+			return Shape;
+		}
+		float Top = 0.f;
+		for (const FVector3f& P : Leaves)
+		{
+			Top = FMath::Max(Top, P.Z);
+		}
+		const int32 Bins = 24;
+		float Reach[Bins] = {};
+		float Widest = 0.f;
+		for (const FVector3f& P : Leaves)
+		{
+			float& R = Reach[FMath::Clamp(int32(P.Z / FMath::Max(Top, 1.f) * Bins), 0, Bins - 1)];
+			R = FMath::Max(R, FVector2f(P.X, P.Y).Size());
+			Widest = FMath::Max(Widest, R);
+		}
+		int32 First = 0;
+		while (First < Bins - 1 && Reach[First] < 0.4f * Widest)
+		{
+			++First;
+		}
+		const float Under = Top * First / Bins;
+		FBox3f Crown(ForceInit);
+		for (const FVector3f& P : Leaves)
+		{
+			if (P.Z >= Under)
+			{
+				Crown += P;
+			}
+		}
+		Shape.Centre = Crown.GetCenter();
+		Shape.Size = Crown.GetExtent().ComponentMax(FVector3f(1.f));
+		// A bush is all crown, but a shadow cast from the ground would sink into a slope.
+		Shape.Skirt = FMath::Max(Under, 0.2f * Top);
+		return Shape;
+	}
+
 	struct FMaterialKey
 	{
 		FString Texture;
@@ -1792,6 +2195,23 @@ return float4(Light * Tint, 1 - Through);
 		TMap<FString, UTexture2D*> Textures;
 		TMap<FString, UMaterialInstanceConstant*> Instances;
 		UMaterial* Masters[4] = {};
+		UMaterial* Tree = nullptr;
+		TMap<FString, TSharedPtr<FPixels>> Pixels;
+
+		/** A mesh texture's pixels, to see what a card shows. */
+		const FPixels& MeshPixels(const FString& File)
+		{
+			TSharedPtr<FPixels>& Found = Pixels.FindOrAdd(File);
+			if (!Found)
+			{
+				Found = MakeShared<FPixels>();
+				if (!File.IsEmpty())
+				{
+					LoadImage(ExportDir / TEXT("meshes") / File, Found->Bgra, Found->Width, Found->Height);
+				}
+			}
+			return *Found;
+		}
 
 		UTexture2D* MeshTexture(const FString& File)
 		{
@@ -1838,27 +2258,48 @@ return float4(Light * Tint, 1 - Through);
 			return MI;
 		}
 
+		/** A tree's material knows its shape, so each tree has its own. */
+		UMaterialInterface* TreeMaterial(const TSharedPtr<FJsonObject>& J, const FString& MeshName, int32 Slot, const FTreeShape& Shape)
+		{
+			UMaterialInstanceConstant* MI = NewAsset<UMaterialInstanceConstant>(FString(Root) / TEXT("Materials/Instances"),
+				FString::Printf(TEXT("MI_%s_%d"), *MeshName, Slot));
+			MI->SetParentEditorOnly(Tree);
+			FString Texture;
+			if (J->TryGetStringField(TEXT("texture"), Texture) && !Texture.IsEmpty())
+			{
+				if (UTexture2D* T = MeshTexture(Texture))
+				{
+					MI->SetTextureParameterValueEditorOnly(FMaterialParameterInfo(TEXT("BaseTexture")), T);
+				}
+			}
+			MI->SetVectorParameterValueEditorOnly(FMaterialParameterInfo(TEXT("CrownCentre")), FLinearColor(Shape.Centre.X, Shape.Centre.Y, Shape.Centre.Z));
+			MI->SetVectorParameterValueEditorOnly(FMaterialParameterInfo(TEXT("CrownSize")), FLinearColor(Shape.Size.X, Shape.Size.Y, Shape.Size.Z));
+			MI->SetScalarParameterValueEditorOnly(FMaterialParameterInfo(TEXT("Skirt")), Shape.Skirt);
+			MI->PostEditChange();
+			Save(MI);
+			return MI;
+		}
+
 		UStaticMesh* Mesh(const TSharedPtr<FJsonObject>& Entry)
 		{
-			const FString File = ExportDir / TEXT("meshes") / Entry->GetStringField(TEXT("file"));
-			TArray<uint8> Data;
-			if (!FFileHelper::LoadFileToArray(Data, *File) || Data.Num() < 8 || FMemory::Memcmp(Data.GetData(), "BWM1", 4) != 0)
+			TArray<FMeshSection> Sections;
+			if (!LoadMeshSections(ExportDir / TEXT("meshes") / Entry->GetStringField(TEXT("file")), Sections))
 			{
-				UE_LOG(LogBW1Import, Error, TEXT("Bad mesh file %s"), *File);
 				return nullptr;
 			}
-			int64 Off = 4;
-			auto ReadU32 = [&](uint32& V) { if (Off + 4 > Data.Num()) return false; FMemory::Memcpy(&V, Data.GetData() + Off, 4); Off += 4; return true; };
-			auto ReadFloats = [&](float* Out, int64 N) { if (Off + 4 * N > Data.Num()) return false; FMemory::Memcpy(Out, Data.GetData() + Off, 4 * N); Off += 4 * N; return true; };
 
 			const TArray<TSharedPtr<FJsonValue>>& Mats = Entry->GetArrayField(TEXT("materials"));
+			const FString MeshName = Entry->GetStringField(TEXT("name"));
+			// A tree's materials wait until its shape is known. Its few cards gain
+			// nothing from Nanite, which would not move them for the shadow either.
+			const bool bTree = Tree && IsTree(MeshName);
 			TArray<UMaterialInterface*> SlotMaterials;
-			bool bNaniteOk = true;
+			bool bNaniteOk = !bTree;
 			for (const TSharedPtr<FJsonValue>& V : Mats)
 			{
 				const FString B = V->AsObject()->GetStringField(TEXT("blend"));
 				bNaniteOk &= B == TEXT("opaque") || B == TEXT("masked");
-				SlotMaterials.Add(Material(V->AsObject()));
+				SlotMaterials.Add(bTree ? nullptr : Material(V->AsObject()));
 			}
 
 			FMeshDescription MD;
@@ -1870,50 +2311,31 @@ return float4(Light * Tint, 1 - Through);
 			UVs.SetNumChannels(1);
 			TPolygonGroupAttributesRef<FName> SlotNames = Attrs.GetPolygonGroupMaterialSlotNames();
 
-			uint32 SectionCount = 0;
-			ReadU32(SectionCount);
 			// One polygon group per material: the build gives the n-th group the n-th
 			// material, so several sharing one would leave the rest without.
 			TMap<uint32, FPolygonGroupID> Groups;
 			TArray<uint32> GroupMaterials;
 			int32 Triangles = 0;
-			for (uint32 S = 0; S < SectionCount; ++S)
+			for (const FMeshSection& Section : Sections)
 			{
-				uint32 MatIndex, NumV, NumI;
-				if (!ReadU32(MatIndex) || !ReadU32(NumV) || !ReadU32(NumI))
-				{
-					return nullptr;
-				}
-				TArray<float> P, N, T;
-				P.SetNumUninitialized(NumV * 3);
-				N.SetNumUninitialized(NumV * 3);
-				T.SetNumUninitialized(NumV * 2);
-				TArray<uint32> I;
-				I.SetNumUninitialized(NumI);
-				if (!ReadFloats(P.GetData(), NumV * 3) || !ReadFloats(N.GetData(), NumV * 3) || !ReadFloats(T.GetData(), NumV * 2)
-					|| Off + 4 * int64(NumI) > Data.Num())
-				{
-					return nullptr;
-				}
-				FMemory::Memcpy(I.GetData(), Data.GetData() + Off, 4 * NumI);
-				Off += 4 * NumI;
-
+				const uint32 MatIndex = Section.Material;
+				const uint32 NumV = Section.NumVertices();
 				TArray<FVertexInstanceID> Inst;
 				Inst.Reserve(NumV);
 				for (uint32 V = 0; V < NumV; ++V)
 				{
 					const FVertexID Vid = MD.CreateVertex();
-					Positions[Vid] = FVector3f(P[V * 3], P[V * 3 + 1], P[V * 3 + 2]);
+					Positions[Vid] = Section.Position(V);
 					const FVertexInstanceID Iid = MD.CreateVertexInstance(Vid);
-					FVector3f Nrm(N[V * 3], N[V * 3 + 1], N[V * 3 + 2]);
+					const FVector3f Nrm(Section.Normals[V * 3], Section.Normals[V * 3 + 1], Section.Normals[V * 3 + 2]);
 					Normals[Iid] = Nrm.GetSafeNormal(UE_SMALL_NUMBER, FVector3f::ZAxisVector);
-					UVs.Set(Iid, 0, FVector2f(T[V * 2], T[V * 2 + 1]));
+					UVs.Set(Iid, 0, Section.UV(V));
 					Inst.Add(Iid);
 				}
-				for (uint32 K = 0; K + 2 < NumI; K += 3)
+				for (int32 K = 0; K + 2 < Section.Indices.Num(); K += 3)
 				{
-					const uint32 A = I[K], B = I[K + 1], C = I[K + 2];
-					if (A >= NumV || B >= NumV || C >= NumV || A == B || B == C || A == C)
+					const uint32 A = Section.Indices[K], B = Section.Indices[K + 1], C = Section.Indices[K + 2];
+					if (!Section.IsTriangle(A, B, C))
 					{
 						continue;
 					}
@@ -1928,9 +2350,25 @@ return float4(Light * Tint, 1 - Through);
 					++Triangles;
 				}
 			}
+			const TArray<FTreeTriangle> TreeTriangles = bTree ? TrianglesOf(Sections) : TArray<FTreeTriangle>();
 			if (Triangles == 0)
 			{
 				return nullptr;
+			}
+
+			if (bTree)
+			{
+				const FTreeShape Shape = MeasureTree(TreeTriangles, [&](int32 Material, FVector2f UV)
+				{
+					FString Texture;
+					return Mats.IsValidIndex(Material) && Mats[Material]->AsObject()->TryGetStringField(TEXT("texture"), Texture)
+						? MeshPixels(Texture).Alpha(UV) : 1.f;
+				});
+				UE_LOG(LogBW1Import, Display, TEXT("Tree %s: crown at %s, size %s, skirt %.0f"), *MeshName, *Shape.Centre.ToString(), *Shape.Size.ToString(), Shape.Skirt);
+				for (int32 S = 0; S < SlotMaterials.Num(); ++S)
+				{
+					SlotMaterials[S] = TreeMaterial(Mats[S]->AsObject(), MeshName, S, Shape);
+				}
 			}
 
 			const int32 Index = int32(Entry->GetNumberField(TEXT("index")));
@@ -1991,6 +2429,9 @@ int32 UBW1ImportCommandlet::Main(const FString& Params)
 	FString TerrainDir = FPaths::ConvertRelativePathToFull(FPaths::ProjectDir(), TEXT("../../assets/terrain"));
 	FParse::Value(*Params, TEXT("Terrain="), TerrainDir);
 	const bool bSkipMeshes = FParse::Param(*Params, TEXT("SkipMeshes"));
+	// Import only the meshes whose name starts with this, and keep the rest.
+	FString OnlyMeshes;
+	FParse::Value(*Params, TEXT("Meshes="), OnlyMeshes);
 	const bool bTerrainOnly = FParse::Param(*Params, TEXT("TerrainOnly"));
 
 	// Landscape inputs.
@@ -2057,6 +2498,7 @@ int32 UBW1ImportCommandlet::Main(const FString& Params)
 	Imp.Masters[int32(EObjectBlend::Masked)] = MakeObjectMaterial(TEXT("M_ObjectMasked"), EObjectBlend::Masked);
 	Imp.Masters[int32(EObjectBlend::Translucent)] = MakeObjectMaterial(TEXT("M_ObjectTranslucent"), EObjectBlend::Translucent);
 	Imp.Masters[int32(EObjectBlend::Additive)] = MakeObjectMaterial(TEXT("M_ObjectAdditive"), EObjectBlend::Additive);
+	Imp.Tree = MakeTreeMaterial(MakeSkyParameters());
 	UMaterial* Water = MakeWaterMaterial();
 	UMaterial* SkyMaterial = MakeSkyMaterial();
 	MakeMoteMaterial();
@@ -2079,7 +2521,7 @@ int32 UBW1ImportCommandlet::Main(const FString& Params)
 			{
 				Meshes.SetNum(Index + 1);
 			}
-			if (bSkipMeshes)
+			if (bSkipMeshes || (!OnlyMeshes.IsEmpty() && !Entry->GetStringField(TEXT("name")).StartsWith(OnlyMeshes)))
 			{
 				const FString Name = FString::Printf(TEXT("SM_%03d_%s"), Index, *Entry->GetStringField(TEXT("name")));
 				const FString Path = FString(Root) / TEXT("Meshes") / Name;

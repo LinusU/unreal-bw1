@@ -11,6 +11,7 @@ class UDirectionalLightComponent;
 class UExponentialHeightFogComponent;
 class UMaterialInstanceDynamic;
 class UMaterialInterface;
+class UMaterialParameterCollection;
 class USkyAtmosphereComponent;
 class USkyLightComponent;
 class UStaticMeshComponent;
@@ -131,6 +132,13 @@ public:
 
 	virtual void OnConstruction(const FTransform& Transform) override;
 
+	/**
+	 * What the sky tells materials, made by the import: the direction to the light
+	 * that casts the shadows, which a material cannot ask for while a shadow is drawn.
+	 */
+	static const TCHAR* const ParametersPath;
+	static const FName ShadowLightParameter;
+
 protected:
 	virtual void BeginPlay() override;
 	virtual void Tick(float DeltaSeconds) override;
@@ -147,4 +155,7 @@ private:
 
 	UPROPERTY(Transient)
 	TObjectPtr<UMaterialInstanceDynamic> DomeInstance;
+
+	UPROPERTY(Transient)
+	TObjectPtr<UMaterialParameterCollection> Parameters;
 };

@@ -8,9 +8,15 @@
 #include "Components/VolumetricCloudComponent.h"
 #include "Engine/StaticMesh.h"
 #include "Materials/MaterialInstanceDynamic.h"
+#include "Materials/MaterialParameterCollection.h"
+#include "Materials/MaterialParameterCollectionInstance.h"
 #include "Misc/CommandLine.h"
+#include "Misc/PackageName.h"
 #include "Misc/Parse.h"
 #include "UObject/ConstructorHelpers.h"
+
+const TCHAR* const ABW1Sky::ParametersPath = TEXT("/Game/Imported/Materials/MPC_Sky");
+const FName ABW1Sky::ShadowLightParameter = TEXT("ShadowLight");
 
 /** The sun's height in degrees at the turns of the game's day. */
 namespace SunAt
@@ -159,6 +165,11 @@ void ABW1Sky::BeginPlay()
 		DomeInstance = UMaterialInstanceDynamic::Create(DomeMaterial, this);
 		Dome->SetMaterial(0, DomeInstance);
 	}
+	// An import from before the trees had their own material has none.
+	if (FPackageName::DoesPackageExist(ParametersPath))
+	{
+		Parameters = LoadObject<UMaterialParameterCollection>(nullptr, ParametersPath);
+	}
 	SetTime(Target, /*bAtOnce=*/true);
 }
 
@@ -253,6 +264,14 @@ void ABW1Sky::Apply()
 		? FMath::Lerp(DuskFill, 1.f, FMath::SmoothStep(3.f, 14.f, Elevation))
 		: FMath::Lerp(DuskFill, NightFill, FMath::SmoothStep(3.f, 12.f, -Elevation));
 	SkyLight->SetIntensity(SkyLightScale * Fill);
+
+	// The sun casts the shadows while it is up, then the moon.
+	UMaterialParameterCollectionInstance* Told = Parameters && GetWorld() ? GetWorld()->GetParameterCollectionInstance(Parameters) : nullptr;
+	if (Told)
+	{
+		const FVector ToLight = -(Elevation > 0.f ? Sun : Moon)->GetForwardVector();
+		Told->SetVectorParameterValue(ShadowLightParameter, FLinearColor(FVector3f(ToLight)));
+	}
 
 	if (DomeInstance)
 	{

@@ -114,6 +114,33 @@ import. `-TerrainOnly` writes only the terrain material and what it scatters, an
 keeps the ground textures already imported: a minute, to try a change to the
 shader. `-Terrain=<dir>` reads the ground materials from elsewhere.
 
+## Trees
+
+The game draws a tree as a few flat cards: upright ones crossed in its trunk, with
+the tree painted from the side, and some lying in its crown, with the crown
+painted from above. The renderer keeps the cards and what is painted on them, and
+changes how they are lit.
+
+- `M_Tree` (written by `BW1Import`) lights a card as the crown it stands for, not
+  as the flat thing it is. A point's normal is that of a ball around the crown,
+  bulging towards whoever looks at the card, so the light falls off across the
+  tree as a whole. The import finds each tree's crown from what its cards show:
+  where the tree first widens, and how far its leaves reach from there up.
+- A tree casts its shadow from under its crown. While a shadow is drawn,
+  everything above the crown's underside slides down the light to a fifth of its
+  height. The ground and the trunk get the shadow they would have had; the leaves
+  do not get each other's, which on crossed cards is a hard-edged mess. The sky
+  tells the material where the light is (`MPC_Sky`): the sun while it is up, then
+  the moon.
+- A card seen edge-on is a line, so it thins out to nothing before that. Leaves
+  let light through, the underside of a crown is in its own shade, and each tree
+  has its own green.
+
+`BW1Import -Meshes=T_` imports only the meshes whose names start with `T_`, the
+trees, and keeps the rest of an earlier import: enough after changing how trees
+are built. A project imported before the trees had their own material needs that
+once, and the Unreal module built.
+
 ## Time of day
 
 The game keeps a clock: `GGameInfo::GetVisualTime` is an hour from 0 to 24, and a
