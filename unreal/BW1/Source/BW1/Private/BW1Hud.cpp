@@ -181,6 +181,41 @@ void FBW1Hud::Draw(UCanvas* Canvas, const FBox2D& Rect, double Seconds, FProject
 		}
 	}
 
+	// Balls of fire: a white-hot core in an orange glow, sized as seen from here.
+	for (uint32 g = 0; g < FMath::Min<uint32>(State.GlowCount, UE_ARRAY_COUNT(State.Glows)); ++g)
+	{
+		const FVector At(State.Glows[g][0], State.Glows[g][1], State.Glows[g][2]);
+		constexpr double Core = 900.0, Halo = 2400.0;
+		FVector2D Centre, Edge;
+		if (!Project(At, Centre) || !Project(At + FVector(0, 0, Core), Edge))
+		{
+			continue;
+		}
+		const double R = FVector2D::Distance(Centre, Edge);
+		constexpr int32 Sides = 32;
+		TArray<FCanvasUVTri> Tris;
+		const auto Ring = [&](double From, double To, FLinearColor Inner, FLinearColor Outer)
+		{
+			for (int32 i = 0; i < Sides; ++i)
+			{
+				const double A0 = UE_TWO_PI * i / Sides, A1 = UE_TWO_PI * (i + 1) / Sides;
+				const FVector2D D0(FMath::Cos(A0), FMath::Sin(A0)), D1(FMath::Cos(A1), FMath::Sin(A1));
+				FCanvasUVTri T;
+				T.V0_Pos = Centre + D0 * From; T.V1_Pos = Centre + D0 * To; T.V2_Pos = Centre + D1 * To;
+				T.V0_Color = Inner; T.V1_Color = Outer; T.V2_Color = Outer;
+				Tris.Add(T);
+				T.V0_Pos = Centre + D0 * From; T.V1_Pos = Centre + D1 * To; T.V2_Pos = Centre + D1 * From;
+				T.V0_Color = Inner; T.V1_Color = Outer; T.V2_Color = Inner;
+				Tris.Add(T);
+			}
+		};
+		Ring(0.0, R, FLinearColor(1.f, 0.97f, 0.85f, 1.f), FLinearColor(1.f, 0.7f, 0.3f, 0.9f));
+		Ring(R, R * Halo / Core, FLinearColor(1.f, 0.45f, 0.1f, 0.6f), FLinearColor(1.f, 0.2f, 0.05f, 0.f));
+		FCanvasTriangleItem Item(Tris, Canvas->DefaultTexture->GetResource());
+		Item.BlendMode = SE_BLEND_Translucent;
+		Canvas->DrawItem(Item);
+	}
+
 	const double S = Rect.GetSize().X / GameWidth;
 	const double GameHeight = Rect.GetSize().Y / S;
 	const auto At = [&](double X, double Y) { return Rect.Min + FVector2D(X, Y) * S; };

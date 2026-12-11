@@ -108,6 +108,9 @@ extern "C"
 		FBW1PromptRaw Prompts[4];
 		uint32 RingCount;
 		FBW1RingRaw Rings[4];
+		/** Balls of fire (the intro's meteor), in Unreal space. */
+		uint32 GlowCount;
+		float Glows[4][3];
 	};
 
 	/** The game's time of day. */

@@ -173,6 +173,9 @@ pub struct Bw1Hud {
     pub prompts: [Bw1Prompt; crate::hud::MAX_PROMPTS],
     pub ring_count: u32,
     pub rings: [Bw1Ring; crate::hud::MAX_RINGS],
+    /// Balls of fire, in Unreal space (cm).
+    pub glow_count: u32,
+    pub glows: [[f32; 3]; crate::hud::MAX_GLOWS],
 }
 
 fn utf16<const N: usize>(s: &str) -> [u16; N] {
@@ -395,6 +398,10 @@ pub unsafe extern "C" fn bw1_hud(h: *mut Handle, out: *mut Bw1Hud) {
     out.line_count = hud.lines.len().min(crate::hud::MAX_LINES) as u32;
     for (o, l) in out.lines.iter_mut().zip(&hud.lines) {
         *o = Bw1Line { text: utf16(&l.text), color: l.color, size: l.size };
+    }
+    out.glow_count = hud.glows.len().min(crate::hud::MAX_GLOWS) as u32;
+    for (o, g) in out.glows.iter_mut().zip(&hud.glows) {
+        *o = ue(*g, 100.0);
     }
     out.ring_count = hud.rings.len().min(crate::hud::MAX_RINGS) as u32;
     for (o, r) in out.rings.iter_mut().zip(&hud.rings) {

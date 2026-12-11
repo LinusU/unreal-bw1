@@ -103,8 +103,20 @@ pub struct Ring {
     pub color: u32,
 }
 
+/// The game's queue of things drawn last, sorted by depth: `{ _, object, draw
+/// function, _, depth, _ }`. The meteor of the intro is one, drawn by
+/// `fn_00828300`, with its position at `+4`.
+const LATE_COUNT: u32 = 0x00EE_9D34;
+const LATE: u32 = 0x00ED_DD30;
+const LATE_SIZE: usize = 24;
+const LATE_MAX: usize = 1024;
+const METEOR_DRAW: [u32; 2] = [0x0082_8300, 0x0082_83D0];
+pub const MAX_GLOWS: usize = 4;
+
 #[derive(Clone, Debug, Default, serde::Serialize)]
 pub struct Hud {
+    /// Glowing balls of fire (the intro's meteor), in game space.
+    pub glows: Vec<[f32; 3]>,
     /// The rings round each player's influence.
     pub rings: Vec<Ring>,
     /// The cinematic bars, 0 (none) to 1 (in).
@@ -128,7 +140,28 @@ pub fn read(dd: &mut Drydock, hand: Option<[f32; 3]>) -> Result<Hud> {
     }
     read_prompts(dd, hand, &mut hud)?;
     read_rings(dd, &mut hud)?;
+    read_glows(dd, &mut hud)?;
     Ok(hud)
+}
+
+fn read_glows(dd: &mut Drydock, hud: &mut Hud) -> Result<()> {
+    let count = (dd.read_u32(LATE_COUNT)? as usize).min(LATE_MAX);
+    if count == 0 {
+        return Ok(());
+    }
+    let q = dd.read(LATE, count * LATE_SIZE)?;
+    for e in q.chunks_exact(LATE_SIZE) {
+        let word = |at: usize| u32::from_le_bytes(e[at..at + 4].try_into().unwrap());
+        if !METEOR_DRAW.contains(&word(8)) || word(4) == 0 || hud.glows.len() >= MAX_GLOWS {
+            continue;
+        }
+        let b = dd.read(word(4) + 4, 12)?;
+        let p: [f32; 3] = std::array::from_fn(|i| f32::from_le_bytes(b[i * 4..i * 4 + 4].try_into().unwrap()));
+        if p.iter().all(|v| v.is_finite()) && !hud.glows.contains(&p) {
+            hud.glows.push(p);
+        }
+    }
+    Ok(())
 }
 
 /// `fn_00826C90`: hidden low down, fading in as the camera rises.
