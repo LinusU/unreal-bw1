@@ -4,6 +4,7 @@
 pub mod drydock;
 pub mod ffi;
 pub mod game;
+pub mod hand;
 pub mod runner;
 pub mod session;
 

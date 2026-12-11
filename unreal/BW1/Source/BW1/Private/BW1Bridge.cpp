@@ -41,6 +41,8 @@ TUniquePtr<FBW1Bridge> FBW1Bridge::Start(const FString& LibraryPath, const FStri
 	Resolve(B->PollFn, TEXT("bw1_poll"));
 	Resolve(B->EntitiesFn, TEXT("bw1_entities"));
 	Resolve(B->MistsFn, TEXT("bw1_mists"));
+	Resolve(B->HandVerticesFn, TEXT("bw1_hand_vertices"));
+	Resolve(B->HandIndicesFn, TEXT("bw1_hand_indices"));
 	Resolve(B->MouseMoveFn, TEXT("bw1_mouse_move"));
 	Resolve(B->MouseButtonFn, TEXT("bw1_mouse_button"));
 	Resolve(B->WheelFn, TEXT("bw1_wheel"));
@@ -76,6 +78,12 @@ EBW1Poll FBW1Bridge::Poll(FBW1StatusRaw& OutStatus, TConstArrayView<FBW1EntityRa
 	OutEntities = TConstArrayView<FBW1EntityRaw>(EntitiesFn(Handle), OutStatus.EntityCount);
 	OutMists = TConstArrayView<FBW1MistRaw>(MistsFn(Handle), OutStatus.MistCount);
 	return EBW1Poll::Running;
+}
+
+void FBW1Bridge::Hand(const FBW1StatusRaw& Status, TConstArrayView<FBW1HandVertexRaw>& OutVertices, TConstArrayView<uint32>& OutIndices) const
+{
+	OutVertices = TConstArrayView<FBW1HandVertexRaw>(HandVerticesFn(Handle), Status.HandVertexCount);
+	OutIndices = TConstArrayView<uint32>(HandIndicesFn(Handle), Status.HandIndexCount);
 }
 
 FString FBW1Bridge::GetError() const

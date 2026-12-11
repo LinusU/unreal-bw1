@@ -60,6 +60,15 @@ pub struct Bw1Mist {
     pub color: [f32; 4],
 }
 
+/// A vertex of the hand, posed: in Unreal centimetres, world space.
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+pub struct Bw1HandVertex {
+    pub position: [f32; 3],
+    pub normal: [f32; 3],
+    pub uv: [f32; 2],
+}
+
 /// The game's time of day (see [`crate::game::Sky`]).
 #[repr(C)]
 #[derive(Default)]
@@ -88,12 +97,21 @@ pub struct Bw1Status {
     pub camera: Bw1Camera,
     pub sky: Bw1Sky,
     pub mist_count: u32,
+    /// The player's hand: its mesh index (for its texture), how many vertices and
+    /// indices [`bw1_hand_vertices`] and [`bw1_hand_indices`] give, none if the game
+    /// draws no hand, and a number that changes only when its triangles do.
+    pub hand_mesh: i32,
+    pub hand_vertex_count: u32,
+    pub hand_index_count: u32,
+    pub hand_topology: u32,
 }
 
 pub struct Handle {
     runner: Runner,
     entities: Vec<Bw1Entity>,
     mists: Vec<Bw1Mist>,
+    hand_vertices: Vec<Bw1HandVertex>,
+    hand_indices: Vec<u32>,
     frame: Option<std::sync::Arc<crate::session::Frame>>,
 }
 
@@ -110,7 +128,14 @@ fn ue(v: [f32; 3], s: f32) -> [f32; 3] {
 pub unsafe extern "C" fn bw1_start(config_json: *const c_char) -> *mut Handle {
     let text = unsafe { CStr::from_ptr(config_json) }.to_string_lossy();
     match serde_json::from_str::<Config>(&text) {
-        Ok(cfg) => Box::into_raw(Box::new(Handle { runner: Runner::start(cfg), entities: Vec::new(), mists: Vec::new(), frame: None })),
+        Ok(cfg) => Box::into_raw(Box::new(Handle {
+            runner: Runner::start(cfg),
+            entities: Vec::new(),
+            mists: Vec::new(),
+            hand_vertices: Vec::new(),
+            hand_indices: Vec::new(),
+            frame: None,
+        })),
         Err(e) => {
             set_error(format!("bad config: {e}"));
             std::ptr::null_mut()
@@ -210,13 +235,54 @@ pub unsafe extern "C" fn bw1_poll(h: *mut Handle, out: *mut Bw1Status) -> i32 {
         color: m.color,
     }));
     out.mist_count = h.mists.len() as u32;
+    h.hand_vertices.clear();
+    h.hand_indices.clear();
+    if let Some(hand) = &snap.hand {
+        hand_to_unreal(hand, &mut h.hand_vertices, &mut h.hand_indices);
+    }
+    out.hand_mesh = snap.hand.as_ref().map_or(-1, |hand| hand.mesh);
+    out.hand_vertex_count = h.hand_vertices.len() as u32;
+    out.hand_index_count = h.hand_indices.len() as u32;
+    out.hand_topology = snap.hand.as_ref().map_or(0, |hand| hand.mesh_ptr);
     1
+}
+
+/// The hand in Unreal space, wound the way Unreal draws front faces.
+fn hand_to_unreal(hand: &crate::hand::Hand, vertices: &mut Vec<Bw1HandVertex>, indices: &mut Vec<u32>) {
+    vertices.extend(hand.positions.iter().zip(&hand.normals).zip(&hand.uvs).map(|((&p, &n), &uv)| Bw1HandVertex {
+        position: ue(p, 100.0),
+        normal: ue(n, 1.0),
+        uv,
+    }));
+    // L3D winds its front faces clockwise and Unreal counter-clockwise (see
+    // `mesh_export.rs`), unless the bones mirror the hand, which turns them over.
+    for t in hand.indices.chunks_exact(3) {
+        indices.extend(if hand.mirrored { [t[0], t[1], t[2]] } else { [t[0], t[2], t[1]] });
+    }
 }
 
 /// The mists of the last poll: `mist_count` of them.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bw1_mists(h: *mut Handle) -> *const Bw1Mist {
     unsafe { &*h }.mists.as_ptr()
+}
+
+/// The hand's vertices as of the last [`bw1_poll`]: `hand_vertex_count` of them.
+///
+/// # Safety
+/// `h` from [`bw1_start`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bw1_hand_vertices(h: *mut Handle) -> *const Bw1HandVertex {
+    unsafe { &*h }.hand_vertices.as_ptr()
+}
+
+/// The hand's triangles as of the last [`bw1_poll`]: `hand_index_count` indices.
+///
+/// # Safety
+/// `h` from [`bw1_start`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bw1_hand_indices(h: *mut Handle) -> *const u32 {
+    unsafe { &*h }.hand_indices.as_ptr()
 }
 
 /// Pointer to the entities copied by the last [`bw1_poll`].

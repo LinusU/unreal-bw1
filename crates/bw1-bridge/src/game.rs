@@ -200,6 +200,8 @@ pub struct Snapshot {
     pub sky: Sky,
     pub entities: Vec<Entity>,
     pub mists: Vec<Mist>,
+    /// The player's hand, when the game draws it.
+    pub hand: Option<crate::hand::Hand>,
 }
 
 /// State that only needs reading once per loaded level.
@@ -213,6 +215,8 @@ pub struct Reader {
     pub signatures: HashMap<String, i32>,
     info_cache: HashMap<u32, (u32, String)>,
     pub names: HashMap<u32, String>,
+    /// The hand's mesh in its bones' spaces.
+    hand: Option<crate::hand::Skin>,
 }
 
 impl Reader {
@@ -404,6 +408,20 @@ impl Reader {
         Ok(out)
     }
 
+    /// The player's hand, posed as the game draws it now.
+    pub fn hand(&mut self, dd: &mut Drydock) -> Result<Option<crate::hand::Hand>> {
+        if self.mesh_index.is_empty() {
+            self.load_mesh_pack(dd)?;
+        }
+        let mut skin = self.hand.take();
+        let hand = crate::hand::read(dd, &mut skin, |dd, ptr| match self.mesh_index.get(&ptr) {
+            Some(&m) => m,
+            None => self.identify(dd, ptr),
+        });
+        self.hand = skin;
+        hand
+    }
+
     /// For each drawn desire flag: `None` if it is not up, else its size while it grows.
     fn flags(dd: &mut Drydock, objects: &[u32], obj_mem: &Gather) -> Result<HashMap<u32, Option<f32>>> {
         let flags: Vec<u32> = objects.iter().copied().filter(|&o| obj_mem.u32(o) == Some(FLAG_VTABLE)).collect();
@@ -489,6 +507,7 @@ impl Reader {
 
     pub fn reset(&mut self) {
         self.mesh_index.clear();
+        self.hand = None;
     }
 }
 

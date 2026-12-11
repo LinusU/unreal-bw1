@@ -1592,6 +1592,37 @@ return Out;
 	 * it: each instance rises in a slow spiral, grows, fades and starts over. Its
 	 * custom data says when it starts, where around the column and how far out.
 	 */
+	/**
+	 * The player's hand (see ABW1World::ApplyHand), with its mesh's BaseTexture. It
+	 * is skin: light goes a little way in and comes out redder, which the game's
+	 * object materials, made for leaves, would let all the way through.
+	 */
+	void MakeHandMaterial()
+	{
+		UMaterial* M = NewAsset<UMaterial>(FString(Root) / TEXT("Materials"), TEXT("M_Hand"));
+		M->BlendMode = BLEND_Opaque;
+		M->SetShadingModel(MSM_Subsurface);
+		auto* Tex = Expr<UMaterialExpressionTextureSampleParameter2D>(M, -700, 0);
+		Tex->ParameterName = TEXT("BaseTexture");
+		Tex->Texture = LoadObject<UTexture2D>(nullptr, TEXT("/Engine/EngineResources/WhiteSquareTexture.WhiteSquareTexture"));
+		UMaterialEditingLibrary::ConnectMaterialProperty(Tex, TEXT("RGB"), MP_BaseColor);
+		auto* Blood = Expr<UMaterialExpressionConstant3Vector>(M, -700, 250);
+		Blood->Constant = FLinearColor(1.f, 0.3f, 0.15f);
+		auto* Under = Expr<UMaterialExpressionMultiply>(M, -350, 200);
+		Under->A.Connect(0, Tex);
+		Under->B.Connect(0, Blood);
+		UMaterialEditingLibrary::ConnectMaterialProperty(Under, TEXT(""), MP_SubsurfaceColor);
+		// How far the light goes in.
+		auto* Depth = Expr<UMaterialExpressionConstant>(M, -350, 350);
+		Depth->R = 0.4f;
+		UMaterialEditingLibrary::ConnectMaterialProperty(Depth, TEXT(""), MP_Opacity);
+		auto* Rough = Expr<UMaterialExpressionConstant>(M, -350, 450);
+		Rough->R = 0.55f;
+		UMaterialEditingLibrary::ConnectMaterialProperty(Rough, TEXT(""), MP_Roughness);
+		UMaterialEditingLibrary::RecompileMaterial(M);
+		Save(M);
+	}
+
 	void MakeMoteMaterial()
 	{
 		UMaterial* M = NewGlowMaterial(TEXT("M_FxMote"));
@@ -2734,6 +2765,7 @@ int32 UBW1ImportCommandlet::Main(const FString& Params)
 	MakeMoteMaterial();
 	MakeBeamMaterial();
 	MakeMistMaterial(Heights, Frame.SeaLevel);
+	MakeHandMaterial();
 
 	// Meshes: imported, or with -SkipMeshes those of an earlier run.
 	TArray<UStaticMesh*> Meshes;

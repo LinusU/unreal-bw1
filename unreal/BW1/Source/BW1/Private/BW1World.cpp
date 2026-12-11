@@ -12,7 +12,10 @@
 #include "ShaderCompiler.h"
 #include "TextureCompiler.h"
 #endif
+#include "Components/DynamicMeshComponent.h"
 #include "Components/InstancedStaticMeshComponent.h"
+#include "DynamicMesh/DynamicMesh3.h"
+#include "DynamicMesh/DynamicMeshAttributeSet.h"
 #include "EngineUtils.h"
 #include "LandscapeProxy.h"
 #include "EngineUtils.h"
@@ -159,9 +162,15 @@ void ABW1World::Tick(float DeltaSeconds)
 	{
 		TConstArrayView<FBW1EntityRaw> Entities;
 		TConstArrayView<FBW1MistRaw> Patches;
+		TConstArrayView<FBW1HandVertexRaw> HandVertices;
+		TConstArrayView<uint32> HandIndices;
 		// Asked before polling, so a held game's poll is of the held frame.
 		const bool bHeld = Compare == ECompare::AwaitingHold && Bridge->IsHeld();
 		const EBW1Poll Poll = Bridge->Poll(Status, Entities, Patches);
+		if (Poll == EBW1Poll::Running)
+		{
+			Bridge->Hand(Status, HandVertices, HandIndices);
+		}
 		if (Poll == EBW1Poll::Exited)
 		{
 			// Quitting from the game's own menu quits the whole thing. Dropping the
@@ -182,6 +191,7 @@ void ABW1World::Tick(float DeltaSeconds)
 			// Another land may come next, with its temples and mists elsewhere.
 			ClearEffects();
 			ApplyMists({});
+			ApplyHand(INDEX_NONE, 0, {}, {});
 		}
 		else if (Status.Frame != LastFrame)
 		{
@@ -210,6 +220,7 @@ void ABW1World::Tick(float DeltaSeconds)
 			LastFrame = Status.Frame;
 			ApplyEntities(Entities);
 			ApplyMists(Patches);
+			ApplyHand(Status.HandMesh, Status.HandTopology, HandVertices, HandIndices);
 			if (Sky)
 			{
 				Sky->SetTime(Status.Sky, /*bAtOnce=*/false);
@@ -221,6 +232,13 @@ void ABW1World::Tick(float DeltaSeconds)
 			PrevCamera = NextCamera = Status.Camera;
 			CompareEntities = Entities;
 			CompareMists = Patches;
+			CompareHandMesh = Status.HandMesh;
+			CompareHandVertices = HandVertices;
+			CompareHandIndices = HandIndices;
+			// Show the hand where it is in the held frame too.
+			ApplyHand(Status.HandMesh, Status.HandTopology, HandVertices, HandIndices);
+			PoseHand(1.f);
+			HandFrom = HandTo;
 			Compare = ECompare::Settling;
 			// Lumen and streaming need longer if we were not rendering the world.
 			CompareFramesLeft = bCompareFromOriginal ? 120 : 30;
@@ -229,6 +247,7 @@ void ABW1World::Tick(float DeltaSeconds)
 		{
 			const float Alpha = FMath::Clamp(float((FPlatformTime::Seconds() - CameraBlendStart) / CameraBlendDuration), 0.f, 1.f);
 			ApplyCamera(NextCamera, Alpha);
+			PoseHand(Alpha);
 		}
 		// Bridge may have just been reset above.
 		if (Bridge && bShowOriginal)
@@ -489,6 +508,146 @@ void ABW1World::ApplyMists(TConstArrayView<FBW1MistRaw> Patches)
 	{
 		UE_LOG(LogBW1, Log, TEXT("Drawing %d of %d mists"), Mists.Num(), Patches.Num());
 	}
+}
+
+void ABW1World::ApplyHand(int32 Mesh, uint32 Topology, TConstArrayView<FBW1HandVertexRaw> Vertices, TConstArrayView<uint32> Indices)
+{
+	using namespace UE::Geometry;
+	if (Vertices.IsEmpty() || Indices.Num() < 3)
+	{
+		if (Hand)
+		{
+			Hand->SetVisibility(false);
+		}
+		HandFrom.Reset();
+		HandTo.Reset();
+		HandShown.Reset();
+		return;
+	}
+	if (!Hand)
+	{
+		Hand = NewObject<UDynamicMeshComponent>(this, TEXT("Hand"));
+		Hand->SetupAttachment(RootComponent);
+		Hand->SetMobility(EComponentMobility::Movable);
+		Hand->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+		Hand->RegisterComponent();
+	}
+	// Moving on from where it is shown, unless it was not there to move from.
+	const bool bMoves = Mesh == HandMesh && Topology == HandTopology && HandShown.Num() == Vertices.Num() && Hand->IsVisible();
+	if (!bMoves)
+	{
+		// The game's triangles share their corners. Where more than two of them meet
+		// at an edge, which a dynamic mesh cannot hold, a triangle gets corners of
+		// its own.
+		FDynamicMesh3 Built;
+		Built.EnableAttributes();
+		FDynamicMeshUVOverlay* UVs = Built.Attributes()->PrimaryUV();
+		FDynamicMeshNormalOverlay* Normals = Built.Attributes()->PrimaryNormals();
+		HandSource.Reset();
+		// Each vertex has its own UV and normal, with the same id as the vertex.
+		const auto Add = [&](int32 Source)
+		{
+			const FBW1HandVertexRaw& V = Vertices[Source];
+			HandSource.Add(Source);
+			UVs->AppendElement(FVector2f(V.UV[0], V.UV[1]));
+			Normals->AppendElement(FVector3f(V.Normal[0], V.Normal[1], V.Normal[2]));
+			return Built.AppendVertex(FVector3d(V.Position[0], V.Position[1], V.Position[2]));
+		};
+		TArray<int32> Shared;
+		Shared.Init(INDEX_NONE, Vertices.Num());
+		for (int32 i = 0; i + 2 < Indices.Num(); i += 3)
+		{
+			const int32 Corners[3] = { int32(Indices[i]), int32(Indices[i + 1]), int32(Indices[i + 2]) };
+			if (!Vertices.IsValidIndex(Corners[0]) || !Vertices.IsValidIndex(Corners[1]) || !Vertices.IsValidIndex(Corners[2])
+				|| Corners[0] == Corners[1] || Corners[1] == Corners[2] || Corners[0] == Corners[2])
+			{
+				continue;
+			}
+			FIndex3i Ids;
+			for (int32 K = 0; K < 3; ++K)
+			{
+				int32& Id = Shared[Corners[K]];
+				Ids[K] = Id = Id == INDEX_NONE ? Add(Corners[K]) : Id;
+			}
+			int32 Triangle = Built.AppendTriangle(Ids);
+			if (Triangle < 0)
+			{
+				Ids = FIndex3i(Add(Corners[0]), Add(Corners[1]), Add(Corners[2]));
+				Triangle = Built.AppendTriangle(Ids);
+			}
+			if (Triangle >= 0)
+			{
+				UVs->SetTriangle(Triangle, Ids);
+				Normals->SetTriangle(Triangle, Ids);
+			}
+		}
+		// The hand's own material (made by the BW1Import commandlet), with its mesh's texture.
+		static const TCHAR* SkinPath = TEXT("/Game/Imported/Materials/M_Hand.M_Hand");
+		UStaticMesh* Source = Meshes.IsValidIndex(Mesh) ? Meshes[Mesh].Get() : nullptr;
+		UMaterialInterface* Painted = Source ? Source->GetMaterial(0) : nullptr;
+		UMaterialInterface* Skin = LoadObject<UMaterialInterface>(nullptr, SkinPath);
+		UTexture* Texture = nullptr;
+		if (Skin && Painted && Painted->GetTextureParameterValue(FHashedMaterialParameterInfo(TEXT("BaseTexture")), Texture) && Texture)
+		{
+			UMaterialInstanceDynamic* Instance = UMaterialInstanceDynamic::Create(Skin, Hand);
+			Instance->SetTextureParameterValue(TEXT("BaseTexture"), Texture);
+			Hand->SetMaterial(0, Instance);
+		}
+		else
+		{
+			UE_CLOG(!Skin, LogBW1, Warning, TEXT("No hand material: run the BW1Import commandlet again"));
+			Hand->SetMaterial(0, Painted);
+		}
+		Hand->SetMesh(MoveTemp(Built));
+		HandMesh = Mesh;
+		HandTopology = Topology;
+		HandShown = Vertices;
+	}
+	HandFrom = HandShown;
+	HandTo = Vertices;
+	Hand->SetVisibility(true);
+}
+
+void ABW1World::PoseHand(float Alpha)
+{
+	using namespace UE::Geometry;
+	if (!Hand || !Hand->IsVisible() || HandTo.Num() != HandFrom.Num() || HandTo.IsEmpty())
+	{
+		return;
+	}
+	HandShown.SetNum(HandTo.Num());
+	for (int32 i = 0; i < HandTo.Num(); ++i)
+	{
+		const FBW1HandVertexRaw& A = HandFrom[i];
+		const FBW1HandVertexRaw& B = HandTo[i];
+		FBW1HandVertexRaw& V = HandShown[i];
+		FVector3f Normal;
+		for (int32 K = 0; K < 3; ++K)
+		{
+			V.Position[K] = FMath::Lerp(A.Position[K], B.Position[K], Alpha);
+			Normal[K] = FMath::Lerp(A.Normal[K], B.Normal[K], Alpha);
+		}
+		Normal.Normalize();
+		V.Normal[0] = Normal.X;
+		V.Normal[1] = Normal.Y;
+		V.Normal[2] = Normal.Z;
+		V.UV[0] = B.UV[0];
+		V.UV[1] = B.UV[1];
+	}
+	FDynamicMesh3* Mesh = Hand->GetMesh();
+	if (!Mesh || Mesh->MaxVertexID() != HandSource.Num())
+	{
+		return;
+	}
+	FDynamicMeshNormalOverlay* Normals = Mesh->Attributes()->PrimaryNormals();
+	for (int32 Id = 0; Id < HandSource.Num(); ++Id)
+	{
+		const FBW1HandVertexRaw& V = HandShown[HandSource[Id]];
+		Mesh->SetVertex(Id, FVector3d(V.Position[0], V.Position[1], V.Position[2]));
+		Normals->SetElement(Id, FVector3f(V.Normal[0], V.Normal[1], V.Normal[2]));
+	}
+	// Moves the vertices and normals the hand is drawn with, and its bounds.
+	Hand->FastNotifyPositionsUpdated(/*bNormals=*/true);
 }
 
 void ABW1World::ApplyEntities(TConstArrayView<FBW1EntityRaw> Entities)
@@ -909,7 +1068,25 @@ void ABW1World::SaveCompare(int32 Width, int32 Height, const TArray<FColor>& Ren
 		Info += FString::Printf(TEXT("%s\n    { \"id\": %u, \"origin\": [%.1f, %.1f, %.1f], \"radius_cm\": %.1f, \"height\": %.3f, \"color\": [%.4f, %.4f, %.4f, %.4f] }"),
 			i ? TEXT(",") : TEXT(""), P.Id, P.Origin[0], P.Origin[1], P.Origin[2], P.RadiusCm, P.Height, P.Color[0], P.Color[1], P.Color[2], P.Color[3]);
 	}
-	Info += TEXT("\n  ]\n}\n");
+	Info += TEXT("\n  ]");
+	// The hand as the game posed it, each vertex's position, normal and UV in a row.
+	if (!CompareHandVertices.IsEmpty())
+	{
+		Info += FString::Printf(TEXT(",\n  \"hand\": {\n    \"mesh\": %d,\n    \"vertices\": ["), CompareHandMesh);
+		for (int32 i = 0; i < CompareHandVertices.Num(); ++i)
+		{
+			const FBW1HandVertexRaw& V = CompareHandVertices[i];
+			Info += FString::Printf(TEXT("%s\n      [%.2f, %.2f, %.2f, %.4f, %.4f, %.4f, %.5f, %.5f]"), i ? TEXT(",") : TEXT(""),
+				V.Position[0], V.Position[1], V.Position[2], V.Normal[0], V.Normal[1], V.Normal[2], V.UV[0], V.UV[1]);
+		}
+		Info += TEXT("\n    ],\n    \"indices\": [");
+		for (int32 i = 0; i < CompareHandIndices.Num(); ++i)
+		{
+			Info += FString::Printf(TEXT("%s%u"), i ? TEXT(", ") : TEXT(""), CompareHandIndices[i]);
+		}
+		Info += TEXT("]\n  }");
+	}
+	Info += TEXT("\n}\n");
 	bOk &= FFileHelper::SaveStringToFile(Info, *(Dir / TEXT("info.json")));
 
 	FinishCompare(bOk ? FString::Printf(TEXT("Saved comparison to %s"), *Dir)
@@ -922,6 +1099,8 @@ void ABW1World::FinishCompare(const FString& Message)
 	Compare = ECompare::Idle;
 	CompareEntities.Empty();
 	CompareMists.Empty();
+	CompareHandVertices.Empty();
+	CompareHandIndices.Empty();
 	if (Bridge)
 	{
 		Bridge->SetHold(false);
@@ -1008,6 +1187,33 @@ bool ABW1World::LoadReplay(const FString& Dir)
 		}
 	}
 	ApplyMists(Patches);
+	// Nor the hand.
+	const TSharedPtr<FJsonObject>* HandInfo = nullptr;
+	if (Info->TryGetObjectField(TEXT("hand"), HandInfo))
+	{
+		TArray<FBW1HandVertexRaw> Vertices;
+		TArray<uint32> Indices;
+		for (const TSharedPtr<FJsonValue>& Value : (*HandInfo)->GetArrayField(TEXT("vertices")))
+		{
+			const TArray<TSharedPtr<FJsonValue>>& Row = Value->AsArray();
+			if (Row.Num() == 8)
+			{
+				FBW1HandVertexRaw V;
+				float* Out[8] = { &V.Position[0], &V.Position[1], &V.Position[2], &V.Normal[0], &V.Normal[1], &V.Normal[2], &V.UV[0], &V.UV[1] };
+				for (int32 K = 0; K < 8; ++K)
+				{
+					*Out[K] = float(Row[K]->AsNumber());
+				}
+				Vertices.Add(V);
+			}
+		}
+		for (const TSharedPtr<FJsonValue>& Value : (*HandInfo)->GetArrayField(TEXT("indices")))
+		{
+			Indices.Add(uint32(Value->AsNumber()));
+		}
+		ApplyHand(int32((*HandInfo)->GetNumberField(TEXT("mesh"))), 1, Vertices, Indices);
+		PoseHand(1.f);
+	}
 	// Older comparisons recorded no time of day: they keep the sky's own, which is noon.
 	const TSharedPtr<FJsonObject>* Time = nullptr;
 	if (Sky && Info->TryGetObjectField(TEXT("sky"), Time))

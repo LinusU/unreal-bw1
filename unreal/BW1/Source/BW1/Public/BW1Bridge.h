@@ -29,6 +29,14 @@ extern "C"
 		float Origin[3];
 	};
 
+	/** A vertex of the player's hand, posed, in world space. */
+	struct FBW1HandVertexRaw
+	{
+		float Position[3];
+		float Normal[3];
+		float UV[2];
+	};
+
 	/** The game's time of day. */
 	struct FBW1SkyRaw
 	{
@@ -66,6 +74,12 @@ extern "C"
 		FBW1CameraRaw Camera;
 		FBW1SkyRaw Sky;
 		uint32 MistCount;
+		/** The player's hand: its mesh index (for its texture), and how many vertices and indices Hand gives (none if not drawn). */
+		int32 HandMesh;
+		uint32 HandVertexCount;
+		uint32 HandIndexCount;
+		/** Changes only when the hand's triangles do. */
+		uint32 HandTopology;
 	};
 }
 
@@ -90,6 +104,8 @@ public:
 	/** Fetch the newest snapshot. */
 	EBW1Poll Poll(FBW1StatusRaw& OutStatus, TConstArrayView<FBW1EntityRaw>& OutEntities, TConstArrayView<FBW1MistRaw>& OutMists);
 	FString GetError() const;
+	/** The player's hand as of the last Poll: its vertices, and its triangles wound for Unreal. */
+	void Hand(const FBW1StatusRaw& Status, TConstArrayView<FBW1HandVertexRaw>& OutVertices, TConstArrayView<uint32>& OutIndices) const;
 
 	void MouseMove(float U, float V, float Aspect);
 	void MouseButton(uint32 Button, bool bDown);
@@ -117,6 +133,8 @@ private:
 	int32 (*PollFn)(void*, FBW1StatusRaw*) = nullptr;
 	const FBW1EntityRaw* (*EntitiesFn)(void*) = nullptr;
 	const FBW1MistRaw* (*MistsFn)(void*) = nullptr;
+	const FBW1HandVertexRaw* (*HandVerticesFn)(void*) = nullptr;
+	const uint32* (*HandIndicesFn)(void*) = nullptr;
 	void (*MouseMoveFn)(void*, float, float, float) = nullptr;
 	void (*MouseButtonFn)(void*, uint32, int32) = nullptr;
 	void (*WheelFn)(void*, int32) = nullptr;

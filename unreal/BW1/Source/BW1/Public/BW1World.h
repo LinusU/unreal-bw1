@@ -16,6 +16,7 @@ class UMaterialInterface;
 class UStaticMesh;
 class UTexture2D;
 class UCanvas;
+class UDynamicMeshComponent;
 
 /** One tree of a forest, where it stands in the forest mesh's own space. */
 USTRUCT()
@@ -186,6 +187,14 @@ private:
 	void ClearEffects();
 	/** Put a ball of mist where the game has each of these, and take away the rest. */
 	void ApplyMists(TConstArrayView<FBW1MistRaw> Patches);
+	/**
+	 * Take the hand as the game posed it in a new frame: none if it draws none. The
+	 * hand then moves there from where it is shown now, over the same time as the
+	 * camera (see PoseHand).
+	 */
+	void ApplyHand(int32 Mesh, uint32 Topology, TConstArrayView<FBW1HandVertexRaw> Vertices, TConstArrayView<uint32> Indices);
+	/** Show the hand Alpha of the way from where it was to where the game has it now. */
+	void PoseHand(float Alpha);
 	void ForwardMouse();
 	void SetShowOriginal(bool bOn);
 	void ShapeWindow();
@@ -222,6 +231,20 @@ private:
 	TMap<uint32, TObjectPtr<UStaticMeshComponent>> Mists;
 	TMap<uint32, FBW1MistRaw> MistsShown;
 
+	/** The player's hand, skinned by the bridge. */
+	UPROPERTY(Transient)
+	TObjectPtr<UDynamicMeshComponent> Hand;
+	/** What the hand's triangles are made of now: its mesh index and the game's topology number. */
+	int32 HandMesh = INDEX_NONE;
+	uint32 HandTopology = 0;
+	/** Which of the game's vertices each of the drawn mesh's vertices is. */
+	TArray<int32> HandSource;
+	/** The game's hand in the last frame but one (as it was shown then) and in the last. */
+	TArray<FBW1HandVertexRaw> HandFrom;
+	TArray<FBW1HandVertexRaw> HandTo;
+	/** The game's vertices as shown now. */
+	TArray<FBW1HandVertexRaw> HandShown;
+
 	uint64 LastFrame = 0;
 	FBW1CameraRaw PrevCamera = {};
 	FBW1CameraRaw NextCamera = {};
@@ -250,5 +273,8 @@ private:
 	FVector2D CompareCursor = FVector2D(-1.0, -1.0);
 	TArray<FBW1EntityRaw> CompareEntities;
 	TArray<FBW1MistRaw> CompareMists;
+	int32 CompareHandMesh = INDEX_NONE;
+	TArray<FBW1HandVertexRaw> CompareHandVertices;
+	TArray<uint32> CompareHandIndices;
 	FDelegateHandle ScreenshotHandle;
 };

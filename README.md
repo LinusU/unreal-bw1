@@ -77,6 +77,7 @@ to the folder, then quits.
 - Input: the cursor position is normalised to the game's 4:3 view. The vertical position is scaled so a point under the cursor in Unreal is the same point in the game, even with a wider window.
 - Time: the game's visual hour at `0xBF3380`, its day and night thresholds at `0xFA2694` and the moon's phase at `0xFA2724`. See [Time of day](#time-of-day).
 - Mist: the list of `Mist` things at `0x205C24` in `GGame` (`0xD0195C`), each with its `LH3DMist` for where it is and how it is drawn now. See [Mist](#mist).
+- Hand: the local player's `CHand`, through `GGame::MyInterface`, and the bones of the object it is drawn as. See [The hand](#the-hand).
 - Terrain: a 2017² heightmap of the island and the sea around it (eight samples per game cell), and two paint maps that say what the game's land textures stand for at each point. See [Terrain](#terrain).
 
 ## Terrain
@@ -241,6 +242,26 @@ The material and its noise texture are made by the `BW1Import` commandlet, so a
 project imported before this needs importing again (`-SkipMeshes -MaterialsOnly`
 is enough). The bridge library and the Unreal module pass the mists in a struct
 they both know: build both.
+
+## The hand
+
+The hand is how you play: it stands on the land under the cursor, and it points,
+grabs and throws. The game draws it as a boned mesh (`Hand_Boned_*.l3d`) with a
+matrix per bone, which `CHand` animates every frame. Each vertex follows one bone.
+
+- The bridge reads those matrices from the hand's `LH3DComplexObject`, in world
+  space with the hand's size in them, and moves each vertex of the mesh with its
+  bone. It leaves the hand out whenever `CHand::Draw` would.
+- Unreal draws the result as a dynamic mesh with `M_Hand`, a skin material with the
+  game's texture on it. Light goes a little way into it, so it is not lit like the
+  game's objects, whose material lets light all the way through, as leaves do. The
+  hand moves from one game frame to the next over the same time as the camera, so
+  it keeps up with the view between the game's 20 frames a second.
+- A comparison records the posed hand in `info.json`, and a replay draws it.
+
+`M_Hand` is made by the `BW1Import` commandlet, so a project imported before this
+needs `-SkipMeshes -MaterialsOnly` once. The bridge library and the Unreal module
+pass the hand in a struct they both know: build both.
 
 ## Tools
 
