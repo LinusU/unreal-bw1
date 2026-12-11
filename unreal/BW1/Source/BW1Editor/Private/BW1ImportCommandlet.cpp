@@ -43,6 +43,7 @@
 #include "Materials/MaterialExpressionTextureObject.h"
 #include "Materials/MaterialExpressionAdd.h"
 #include "Materials/MaterialExpressionScalarParameter.h"
+#include "Materials/MaterialExpressionSubtract.h"
 #include "Materials/MaterialExpressionSkyAtmosphereLightIlluminance.h"
 #include "Materials/MaterialExpressionSkyAtmosphereViewLuminance.h"
 #include "Materials/MaterialExpressionSingleLayerWaterMaterialOutput.h"
@@ -311,6 +312,50 @@ namespace BW1Import
 		{
 			FollowTerrain(M, *Follow);
 		}
+		UMaterialEditingLibrary::RecompileMaterial(M);
+		Save(M);
+		return M;
+	}
+
+	/**
+	 * Master material for a building being built: the object material, cut off above
+	 * the world height CutTop (set per building while the game runs).
+	 */
+	UMaterial* MakeCutMaterial()
+	{
+		UMaterial* M = NewAsset<UMaterial>(FString(Root) / TEXT("Materials"), TEXT("M_ObjectCut"));
+		M->BlendMode = BLEND_Masked;
+		// Open at the top: its inside shows.
+		M->TwoSided = true;
+		M->OpacityMaskClipValue = 0.5f;
+		auto* Tex = Expr<UMaterialExpressionTextureSampleParameter2D>(M, -700, 0);
+		Tex->ParameterName = TEXT("BaseTexture");
+		Tex->Texture = LoadObject<UTexture2D>(nullptr, TEXT("/Engine/EngineResources/WhiteSquareTexture.WhiteSquareTexture"));
+		auto* Tint = Expr<UMaterialExpressionVectorParameter>(M, -700, 300);
+		Tint->ParameterName = TEXT("Tint");
+		Tint->DefaultValue = FLinearColor::White;
+		auto* Mul = Expr<UMaterialExpressionMultiply>(M, -350, 100);
+		Mul->A.Connect(0, Tex);
+		Mul->B.Connect(0, Tint);
+		UMaterialEditingLibrary::ConnectMaterialProperty(Mul, TEXT(""), MP_BaseColor);
+		auto* Rough = Expr<UMaterialExpressionConstant>(M, -350, 300);
+		Rough->R = 0.85f;
+		UMaterialEditingLibrary::ConnectMaterialProperty(Rough, TEXT(""), MP_Roughness);
+
+		auto* Top = Expr<UMaterialExpressionScalarParameter>(M, -700, 500);
+		Top->ParameterName = TEXT("CutTop");
+		Top->DefaultValue = 1e7f;
+		auto* World = Expr<UMaterialExpressionWorldPosition>(M, -700, 650);
+		auto* Z = Expr<UMaterialExpressionComponentMask>(M, -500, 650);
+		Z->R = false;
+		Z->G = false;
+		Z->B = true;
+		Z->A = false;
+		Z->Input.Connect(0, World);
+		auto* Below = Expr<UMaterialExpressionSubtract>(M, -350, 550);
+		Below->A.Connect(0, Top);
+		Below->B.Connect(0, Z);
+		UMaterialEditingLibrary::ConnectMaterialProperty(Below, TEXT(""), MP_OpacityMask);
 		UMaterialEditingLibrary::RecompileMaterial(M);
 		Save(M);
 		return M;
@@ -2834,6 +2879,7 @@ int32 UBW1ImportCommandlet::Main(const FString& Params)
 	Imp.Masters[int32(EObjectBlend::Masked)] = MakeObjectMaterial(TEXT("M_ObjectMasked"), EObjectBlend::Masked);
 	Imp.Masters[int32(EObjectBlend::Translucent)] = MakeObjectMaterial(TEXT("M_ObjectTranslucent"), EObjectBlend::Translucent);
 	Imp.Masters[int32(EObjectBlend::Additive)] = MakeObjectMaterial(TEXT("M_ObjectAdditive"), EObjectBlend::Additive);
+	MakeCutMaterial();
 	Imp.Tree = MakeTreeMaterial(MakeSkyParameters());
 	UMaterial* Water = MakeWaterMaterial();
 	UMaterial* SkyMaterial = MakeSkyMaterial();
