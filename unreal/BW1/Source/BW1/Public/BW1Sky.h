@@ -83,7 +83,7 @@ public:
 	 * and would otherwise go black against the bright sky.
 	 */
 	UPROPERTY(EditAnywhere, Config, Category = "Black & White|Light")
-	float DuskFill = 3.2f;
+	float DuskFill = 8.f;
 
 	/** And at night, so that moonlight is soft and its shadows are not black. */
 	UPROPERTY(EditAnywhere, Config, Category = "Black & White|Light")
@@ -99,7 +99,7 @@ public:
 	float GoldenExposure = 2.f;
 
 	UPROPERTY(EditAnywhere, Config, Category = "Black & White|Light")
-	float DuskExposure = 1.3f;
+	float DuskExposure = 2.f;
 
 	UPROPERTY(EditAnywhere, Config, Category = "Black & White|Light")
 	float TwilightExposure = 4.8f;
