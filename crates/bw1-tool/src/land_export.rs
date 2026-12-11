@@ -192,7 +192,12 @@ pub fn export(lnd_path: &Path, out: &Path) -> Result<LandManifest> {
             let (xf, zf) = (origin[0] as f32 + row as f32 * step, origin[1] as f32 + col as f32 * step);
             let (x_m, z_m) = (xf * lnd::CELL_SIZE, zf * lnd::CELL_SIZE);
             let mut h_m = sample(xf, zf);
+            // Crags break up cliffs, but must not dig pools at their foot.
+            let before = h_m;
             h_m += relief(&sample, xf, zf, h_m);
+            if before > SEA_LEVEL_M {
+                h_m = h_m.max(before.min(SEA_LEVEL_M + SHORE_BAND_M));
+            }
             // The game's coast is ragged; the cell grid alone gives straight edges.
             let near = (1.0 - (h_m - SEA_LEVEL_M).abs() / SHORE_BAND_M).max(0.0);
             if near > 0.0 {
@@ -389,7 +394,13 @@ fn catmull_rom_2d(grid: &[f32], n: usize, xf: f32, zf: f32) -> f32 {
         let x = x0 - 1 + i as isize;
         *r = cr(at(x, z0 - 1), at(x, z0), at(x, z0 + 1), at(x, z0 + 2), tz);
     }
-    cr(rows[0], rows[1], rows[2], rows[3], tx)
+    // Kept within the four vertices around it: a spline overshoots next to a cliff,
+    // and on a beach just above the sea that digs a pond in every cell.
+    let (x1, z1) = (x0 + 1, z0 + 1);
+    let corners = [at(x0, z0), at(x1, z0), at(x0, z1), at(x1, z1)];
+    let lo = corners.iter().copied().fold(f32::INFINITY, f32::min);
+    let hi = corners.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    cr(rows[0], rows[1], rows[2], rows[3], tx).clamp(lo, hi)
 }
 
 fn cr(p0: f32, p1: f32, p2: f32, p3: f32, t: f32) -> f32 {
