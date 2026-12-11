@@ -89,6 +89,8 @@ void ABW1World::BeginPlay()
 	{
 		PC->SetViewTarget(this);
 		PC->bShowMouseCursor = true;
+		// The game's hand is the pointer: keep the mouse free, but draw no cursor of its own.
+		PC->DefaultMouseCursor = EMouseCursor::None;
 		FInputModeGameAndUI Mode;
 		Mode.SetHideCursorDuringCapture(false);
 		Mode.SetLockMouseToViewportBehavior(EMouseLockMode::DoNotLock);
