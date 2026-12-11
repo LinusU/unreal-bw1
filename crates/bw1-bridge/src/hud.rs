@@ -202,10 +202,9 @@ fn read_lines(dd: &mut Drydock, game: u32, hud: &mut Hud) -> Result<()> {
     }
     let t = dd.read(text, TEXT_SIZE)?;
     let word = |at: u32| u32::from_le_bytes(t[at as usize..at as usize + 4].try_into().unwrap());
+    // Where the newest line is in the ring (0 is a place like another); a line the
+    // game has taken down has no text.
     let count = word(TEXT_COUNT);
-    if count == 0 {
-        return Ok(());
-    }
     hud.text_box = std::array::from_fn(|i| word(TEXT_BOX + 4 * i as u32) as i32);
     let fade = f32::from_bits(word(TEXT_FADE));
     let fade = if fade.is_finite() { fade.clamp(0.0, 1.0) } else { 1.0 };
@@ -219,7 +218,7 @@ fn read_lines(dd: &mut Drydock, game: u32, hud: &mut Hud) -> Result<()> {
         let rgb = word(at + 0xC) & 0x00FF_FFFF;
         // The newest fades in; older ones are dimmer the further down they are.
         let alpha = if n == 0 { 255.0 * fade } else { 255.0 * scale - 20.0 };
-        hud.lines.push(Line { text: wide(&dd.read(ptr, 512)?), color: rgb | (alpha.clamp(0.0, 255.0) as u32) << 24, size: 20.0 * scale });
+        hud.lines.push(Line { text: without_codes(&wide(&dd.read(ptr, 512)?)), color: rgb | (alpha.clamp(0.0, 255.0) as u32) << 24, size: 20.0 * scale });
     }
     Ok(())
 }
@@ -279,6 +278,25 @@ fn project(dd: &mut Drydock, p: [f32; 3]) -> Result<Option<[f32; 2]>> {
     Ok(Some([(400.0 + 400.0 * x / w).trunc(), (300.0 - 300.0 * y / w).trunc()]))
 }
 
+/// A line of text without the codes the game puts in it for pictures of the mouse
+/// (`$m6`), which it draws apart.
+fn without_codes(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(at) = rest.find("$m") {
+        let digits = rest[at + 2..].bytes().take_while(u8::is_ascii_digit).count();
+        if digits == 0 {
+            out.push_str(&rest[..at + 2]);
+            rest = &rest[at + 2..];
+            continue;
+        }
+        out.push_str(&rest[..at]);
+        rest = &rest[at + 2 + digits..];
+    }
+    out.push_str(rest);
+    out.trim_end().to_string()
+}
+
 /// A NUL-terminated UTF-16 string.
 fn wide(b: &[u8]) -> String {
     let units: Vec<u16> = b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|&u| u != 0).collect();
@@ -293,5 +311,11 @@ mod tests {
     fn wide_stops_at_nul() {
         let b: Vec<u8> = "Move\0junk".encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
         assert_eq!(wide(&b), "Move");
+    }
+
+    #[test]
+    fn picture_codes_are_dropped() {
+        assert_eq!(without_codes("Zoom. $m6 $m9 $m10"), "Zoom.");
+        assert_eq!(without_codes("Pay $5 or $more"), "Pay $5 or $more");
     }
 }
