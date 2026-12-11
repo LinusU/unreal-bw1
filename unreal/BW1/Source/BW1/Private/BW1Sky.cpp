@@ -24,9 +24,10 @@ namespace SunAt
 	constexpr float Midnight = -32.f;
 	/** The game's sky is fully night until here. */
 	constexpr float NightEnd = -14.f;
-	/** The game's dusk sky, from start to end: the sun crosses the horizon. */
-	constexpr float DuskStart = -3.f;
-	constexpr float DuskEnd = 2.5f;
+	/** The game's dusk sky, from start to end: a red sun low over the horizon (the
+	 * intro's sunset is just inside it). */
+	constexpr float DuskStart = 1.5f;
+	constexpr float DuskEnd = 5.f;
 	/** The game's sky is fully day from here. */
 	constexpr float DayStart = 11.f;
 }
