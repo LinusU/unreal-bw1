@@ -6,6 +6,7 @@ pub mod ffi;
 pub mod game;
 pub mod anim;
 pub mod hand;
+pub mod hud;
 pub mod runner;
 pub mod session;
 pub mod skin;

@@ -51,6 +51,54 @@ extern "C"
 		const uint32* Indices;
 	};
 
+	/** A subtitle line. */
+	struct FBW1LineRaw
+	{
+		/** UTF-16, NUL-terminated. */
+		uint16 Text[256];
+		/** 0xAARRGGBB. */
+		uint32 Color;
+		/** Height in pixels of the game's 800x600 screen. */
+		float Size;
+	};
+
+	/** A help prompt: the tooltip by the hand, or "Continue". */
+	struct FBW1PromptRaw
+	{
+		uint16 Text[128];
+		/** Where it is anchored, in the 800x600 screen: the hand, or its own spot. */
+		float X;
+		float Y;
+		/** 0x02: at the hand. 0xF00: with four arrows. */
+		uint32 Flags;
+		/** 0 steady, 1 blinking, 2 blinking twice. */
+		uint32 Mode;
+		/** The mouse button its picture shows: 1 left, 2 right, 3 both, 4 middle. */
+		uint32 Button;
+		/** The row of mouse pictures, 3 for none. */
+		uint32 Mouse;
+		/** Picture size in pixels. */
+		uint32 Icon;
+		/** Text colour and picture tint, 0xAARRGGBB. */
+		uint32 Color;
+		uint32 Tint;
+		/** Text goes left of the picture. */
+		uint32 Left;
+	};
+
+	/** What the game shows over its picture, in its 800x600 screen. */
+	struct FBW1HudRaw
+	{
+		/** The cinematic bars, 0 to 1. */
+		float Bars;
+		int32 TextBox[4];
+		/** Newest (top) first. */
+		uint32 LineCount;
+		FBW1LineRaw Lines[4];
+		uint32 PromptCount;
+		FBW1PromptRaw Prompts[4];
+	};
+
 	/** The game's time of day. */
 	struct FBW1SkyRaw
 	{
@@ -122,6 +170,8 @@ public:
 	FString GetError() const;
 	/** The player's hand as of the last Poll: its vertices, and its triangles wound for Unreal. */
 	void Hand(const FBW1StatusRaw& Status, TConstArrayView<FBW1HandVertexRaw>& OutVertices, TConstArrayView<uint32>& OutIndices) const;
+	/** What the game shows over its picture, as of the last Poll. */
+	void Hud(FBW1HudRaw& Out) const;
 	/** The animated objects as of the last Poll, valid until the next. */
 	void Posed(const FBW1StatusRaw& Status, TArray<FBW1PosedRaw>& Out) const;
 
@@ -158,6 +208,7 @@ private:
 	const FBW1HandVertexRaw* (*HandVerticesFn)(void*) = nullptr;
 	const uint32* (*HandIndicesFn)(void*) = nullptr;
 	int32 (*PosedFn)(void*, uint32, FBW1PosedRaw*) = nullptr;
+	void (*HudFn)(void*, FBW1HudRaw*) = nullptr;
 	void (*MouseMoveFn)(void*, float, float, float) = nullptr;
 	void (*MouseButtonFn)(void*, uint32, int32) = nullptr;
 	void (*WheelFn)(void*, int32) = nullptr;

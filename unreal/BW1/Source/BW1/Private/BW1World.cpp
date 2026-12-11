@@ -140,6 +140,14 @@ void ABW1World::BeginPlay()
 		UE_LOG(LogBW1, Display, TEXT("Starting the game from %s"), *Restore);
 	}
 	FParse::Value(FCommandLine::Get(), TEXT("BW1Capture="), CaptureAfter);
+	{
+		TSharedPtr<FJsonObject> Config;
+		FString Root;
+		if (FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(ConfigJson), Config) && Config && Config->TryGetStringField(TEXT("root"), Root))
+		{
+			Hud.Load(ResolveProjectPath(Root), HudTextures);
+		}
+	}
 	Bridge = FBW1Bridge::Start(ResolveProjectPath(BridgeLibrary), ConfigJson, Error);
 	if (!Bridge)
 	{
@@ -218,6 +226,7 @@ void ABW1World::Tick(float DeltaSeconds)
 			ApplyMists({});
 			ApplyHand(INDEX_NONE, 0, {}, {});
 			ApplyPosed({});
+			Hud.Clear();
 		}
 		else if (Status.Frame != LastFrame)
 		{
@@ -249,6 +258,9 @@ void ABW1World::Tick(float DeltaSeconds)
 			ApplyHand(Status.HandMesh, Status.HandTopology, HandVertices, HandIndices);
 			Bridge->Posed(Status, PosedObjects);
 			ApplyPosed(PosedObjects);
+			FBW1HudRaw HudState;
+			Bridge->Hud(HudState);
+			Hud.Set(HudState);
 			if (Sky)
 			{
 				Sky->SetTime(Status.Sky, /*bAtOnce=*/false);
@@ -840,8 +852,17 @@ void ABW1World::UpdateOriginalTexture()
 
 void ABW1World::DrawOverlay(UCanvas* Canvas)
 {
-	if (!bShowOriginal || !Canvas)
+	if (!Canvas)
 	{
+		return;
+	}
+	if (!bShowOriginal)
+	{
+		const UGameViewportClient* VC = GetWorld()->GetGameViewport();
+		const FIntPoint Pixels = VC && VC->Viewport ? VC->Viewport->GetSizeXY() : FIntPoint(Canvas->SizeX, Canvas->SizeY);
+		const float Scale = Canvas->GetDPIScale();
+		const FBox2D PixelRect = GameRect(Pixels);
+		Hud.Draw(Canvas, FBox2D(PixelRect.Min / Scale, PixelRect.Max / Scale), GetWorld()->GetRealTimeSeconds());
 		return;
 	}
 	// The canvas can be sized to the camera's 4:3 view rather than the window, so
@@ -972,7 +993,11 @@ void ABW1World::TickCompare()
 	{
 		Compare = ECompare::AwaitingScreenshot;
 		ScreenshotHandle = UGameViewportClient::OnScreenshotCaptured().AddUObject(this, &ABW1World::SaveCompare);
-		FScreenshotRequest::RequestScreenshot(/*bShowUI=*/false);
+		// With the subtitles and prompts, which the original has too, but not the
+		// engine's own messages.
+		bCompareScreenMessages = GAreScreenMessagesEnabled;
+		GAreScreenMessagesEnabled = false;
+		FScreenshotRequest::RequestScreenshot(/*bShowUI=*/true);
 	}
 }
 
@@ -982,6 +1007,7 @@ void ABW1World::SaveCompare(int32 Width, int32 Height, const TArray<FColor>& Ren
 	{
 		return;
 	}
+	GAreScreenMessagesEnabled = bCompareScreenMessages;
 	uint32 GameW = 0, GameH = 0;
 	uint64 Serial = 0;
 	const uint8* Pixels = Bridge->Frame(GameW, GameH, Serial);

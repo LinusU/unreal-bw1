@@ -142,6 +142,8 @@ impl Session {
         (snap.entities, snap.posed) = self.reader.entities(&mut self.dd)?;
         snap.mists = Reader::mists(&mut self.dd)?;
         snap.hand = self.reader.hand(&mut self.dd)?;
+        let at = crate::hand::position(&mut self.dd)?;
+        snap.hud = crate::hud::read(&mut self.dd, at)?;
         Ok(snap)
     }
 

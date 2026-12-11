@@ -1,0 +1,242 @@
+#include "BW1Hud.h"
+#include "Engine/Canvas.h"
+#include "Engine/Engine.h"
+#include "Engine/Font.h"
+#include "Engine/Texture2D.h"
+#include "CanvasItem.h"
+#include "Fonts/FontMeasure.h"
+#include "Framework/Application/SlateApplication.h"
+#include "Misc/FileHelper.h"
+#include "Rendering/SlateRenderer.h"
+#include "Styling/CoreStyle.h"
+
+namespace
+{
+	/** The game lays everything out on an 800x600 screen. */
+	constexpr double GameWidth = 800.0;
+	/** The cinematic picture is 16:9 within it. */
+	constexpr double WideAspect = 0.5625;
+	/** Prompt flags: at the hand, and with four arrows round the picture. */
+	constexpr uint32 AtHand = 0x02;
+	constexpr uint32 Arrows = 0xF00;
+	/** Prompt text height, and the clearance the game keeps round the picture. */
+	constexpr double PromptText = 16.0;
+
+	/** A 256x256 picture from the game's headerless RGB file and its 8-bit alpha file. */
+	UTexture2D* LoadRaw(const FString& Rgb, const FString& Alpha)
+	{
+		constexpr int32 Size = 256;
+		TArray<uint8> Colors, Alphas;
+		if (!FFileHelper::LoadFileToArray(Colors, *Rgb) || !FFileHelper::LoadFileToArray(Alphas, *Alpha)
+			|| Colors.Num() != Size * Size * 3 || Alphas.Num() != Size * Size)
+		{
+			UE_LOG(LogTemp, Warning, TEXT("BW1: cannot read the picture %s"), *Rgb);
+			return nullptr;
+		}
+		UTexture2D* Texture = UTexture2D::CreateTransient(Size, Size, PF_B8G8R8A8);
+		if (!Texture)
+		{
+			return nullptr;
+		}
+		Texture->SRGB = true;
+		Texture->Filter = TF_Bilinear;
+		Texture->AddressX = TA_Clamp;
+		Texture->AddressY = TA_Clamp;
+		uint8* Out = static_cast<uint8*>(Texture->GetPlatformData()->Mips[0].BulkData.Lock(LOCK_READ_WRITE));
+		for (int32 i = 0; i < Size * Size; ++i)
+		{
+			Out[i * 4 + 0] = Colors[i * 3 + 2];
+			Out[i * 4 + 1] = Colors[i * 3 + 1];
+			Out[i * 4 + 2] = Colors[i * 3 + 0];
+			Out[i * 4 + 3] = Alphas[i];
+		}
+		Texture->GetPlatformData()->Mips[0].BulkData.Unlock();
+		Texture->UpdateResource();
+		return Texture;
+	}
+
+	FLinearColor Argb(uint32 C, float Alpha = -1.f)
+	{
+		FColor Color((C >> 16) & 0xFF, (C >> 8) & 0xFF, C & 0xFF, C >> 24);
+		FLinearColor Linear(Color);
+		if (Alpha >= 0.f)
+		{
+			Linear.A = Alpha;
+		}
+		return Linear;
+	}
+
+	/** Our font, sized so its tallest letters are Height canvas units. */
+	FSlateFontInfo Font(double Height)
+	{
+		static double PerPoint = 0.0;
+		if (PerPoint <= 0.0)
+		{
+			PerPoint = 96.0 / 72.0;
+			if (FSlateApplication::IsInitialized())
+			{
+				const TSharedRef<FSlateFontMeasure> Measure = FSlateApplication::Get().GetRenderer()->GetFontMeasureService();
+				const double Tall = Measure->GetMaxCharacterHeight(FCoreStyle::GetDefaultFontStyle("Bold", 100));
+				PerPoint = Tall > 0.0 ? Tall / 100.0 : PerPoint;
+			}
+		}
+		return FCoreStyle::GetDefaultFontStyle("Bold", FMath::Max(1, FMath::RoundToInt32(Height / PerPoint)));
+	}
+
+	double Width(const FString& Text, const FSlateFontInfo& FontInfo)
+	{
+		if (FSlateApplication::IsInitialized())
+		{
+			return FSlateApplication::Get().GetRenderer()->GetFontMeasureService()->Measure(Text, FontInfo).X;
+		}
+		return Text.Len() * FontInfo.Size * 0.6;
+	}
+
+	/** Text the way the game draws it: over two black copies, up-left and down-right. */
+	void Text(UCanvas* Canvas, const FString& String, const FSlateFontInfo& FontInfo, FVector2D At, FLinearColor Color, double Shadow)
+	{
+		FCanvasTextItem Item(At, FText::FromString(String), FontInfo, FLinearColor(0, 0, 0, Color.A));
+		// Draws nothing without a font of the runtime kind, though FontInfo decides the look.
+		Item.Font = GEngine->GetMediumFont();
+		Item.BlendMode = SE_BLEND_Translucent;
+		Item.Position = At - FVector2D(Shadow);
+		Canvas->DrawItem(Item);
+		Item.Position = At + FVector2D(Shadow);
+		Canvas->DrawItem(Item);
+		Item.SetColor(Color);
+		Item.Position = At;
+		Canvas->DrawItem(Item);
+	}
+
+	void Tile(UCanvas* Canvas, UTexture2D* Texture, FVector2D At, FVector2D Size, FVector2D UV0, FVector2D UV1, FLinearColor Color)
+	{
+		if (!Texture)
+		{
+			return;
+		}
+		FCanvasTileItem Item(At, Texture->GetResource(), Size, UV0, UV1, Color);
+		Item.BlendMode = SE_BLEND_Translucent;
+		Canvas->DrawItem(Item);
+	}
+}
+
+void FBW1Hud::Load(const FString& GameRoot, TArray<TObjectPtr<UTexture2D>>& Keep)
+{
+	const FString Dir = GameRoot / TEXT("Data/Textures");
+	Mouse = LoadRaw(Dir / TEXT("mousehelp.raw"), Dir / TEXT("mousehelpa.raw"));
+	Atmos = LoadRaw(Dir / TEXT("ATMOS.RAW"), Dir / TEXT("ATMOSA.RAW"));
+	Keep.Add(Mouse);
+	Keep.Add(Atmos);
+}
+
+void FBW1Hud::Draw(UCanvas* Canvas, const FBox2D& Rect, double Seconds) const
+{
+	const double S = Rect.GetSize().X / GameWidth;
+	const double GameHeight = Rect.GetSize().Y / S;
+	const auto At = [&](double X, double Y) { return Rect.Min + FVector2D(X, Y) * S; };
+
+	// The cinematic bars slide in from the top and bottom.
+	if (State.Bars > 0.f)
+	{
+		const double Bar = FMath::Max(0.0, (GameHeight - GameWidth * WideAspect) * 0.5 * State.Bars);
+		Canvas->SetDrawColor(FColor::Black);
+		Canvas->DrawTile(Canvas->DefaultTexture, Rect.Min.X, Rect.Min.Y, Rect.GetSize().X, Bar * S, 0, 0, 1, 1);
+		Canvas->DrawTile(Canvas->DefaultTexture, Rect.Min.X, Rect.Max.Y - Bar * S, Rect.GetSize().X, Bar * S, 0, 0, 1, 1);
+	}
+
+	// Subtitles: a dark band, the newest line on top and the older ones smaller below.
+	if (State.LineCount > 0)
+	{
+		const int32* Box = State.TextBox;
+		FCanvasTileItem Band(At(Box[0], Box[1]), FVector2D(Box[2] - Box[0], Box[3] - Box[1]) * S, FLinearColor(0, 0, 0, 0.5f));
+		Band.BlendMode = SE_BLEND_Translucent;
+		Canvas->DrawItem(Band);
+		double Y = Box[1] + 6.0;
+		for (uint32 i = 0; i < FMath::Min<uint32>(State.LineCount, UE_ARRAY_COUNT(State.Lines)); ++i)
+		{
+			const FBW1LineRaw& Line = State.Lines[i];
+			const FString String(reinterpret_cast<const UTF16CHAR*>(Line.Text));
+			const FSlateFontInfo FontInfo = Font(Line.Size * 0.8 * S);
+			const double W = Width(String, FontInfo);
+			Text(Canvas, String, FontInfo, FVector2D(At(GameWidth * 0.5, Y).X - W * 0.5, At(0, Y).Y), Argb(Line.Color), S);
+			Y += Line.Size * 1.05;
+		}
+	}
+
+	// Prompts: a picture of the mouse with the button to press lit, and what it does.
+	for (uint32 i = 0; i < FMath::Min<uint32>(State.PromptCount, UE_ARRAY_COUNT(State.Prompts)); ++i)
+	{
+		const FBW1PromptRaw& P = State.Prompts[i];
+		const FString String(reinterpret_cast<const UTF16CHAR*>(P.Text));
+		const FLinearColor Color = Argb(P.Color);
+		const FSlateFontInfo FontInfo = Font(PromptText * 0.8 * S);
+		const double TextW = String.IsEmpty() ? 0.0 : Width(String, FontInfo) / S;
+		const double Icon = P.Icon > 0 && P.Icon < 128 ? P.Icon : 24.0;
+		const bool bArrows = (P.Flags & Arrows) == Arrows;
+		FVector2D IconAt, TextAt;
+		if (P.Flags & AtHand)
+		{
+			// Beside the hand, on whichever side has room.
+			const double X = FMath::Clamp<double>(P.X, 0.0, GameWidth - Icon);
+			const double Y = FMath::Clamp<double>(P.Y, 0.0, GameHeight - Icon);
+			if (P.Left)
+			{
+				IconAt = FVector2D(X - 13.0 - (bArrows ? 12.0 : 0.0), Y);
+				TextAt = FVector2D(IconAt.X - (bArrows ? 15.0 : 0.0) - TextW, Y + 4.0);
+			}
+			else
+			{
+				TextAt = FVector2D(X - 12.0, Y + 4.0);
+				IconAt = FVector2D(TextAt.X + TextW, Y);
+			}
+		}
+		else
+		{
+			// Its own spot is the picture's right edge, centred on it.
+			IconAt = FVector2D(P.X - Icon, P.Y - Icon * 0.5);
+			TextAt = FVector2D(IconAt.X - TextW, P.Y - PromptText * 0.5);
+		}
+		const FLinearColor Tint = Argb(P.Tint, Color.A);
+		if (P.Mouse != 3 && Mouse)
+		{
+			// The picture with the button lit or not: blinking ones flash it.
+			const double T = FMath::Fmod(Seconds, 1.0);
+			const bool bLit = P.Mode == 1 ? T < 0.5 : P.Mode == 2 ? (T < 0.15 || (T > 0.3 && T < 0.45)) : true;
+			int32 Cell = 0;
+			switch (P.Button)
+			{
+			case 1:
+			case 2: Cell = (bLit ? 1 : 0) + 4 * P.Mouse; break;
+			case 3: Cell = 2 + 4 * P.Mouse; break;
+			case 4: Cell = 3 + 4 * P.Mouse; break;
+			default: Cell = 4 * P.Mouse; break;
+			}
+			Cell = FMath::Clamp(Cell, 0, 15);
+			FVector2D UV0((Cell & 3) * 0.25, (Cell >> 2) * 0.25), UV1 = UV0 + FVector2D(0.25);
+			if (P.Button == 1)
+			{
+				// The left button is the right one's picture mirrored.
+				Swap(UV0.X, UV1.X);
+			}
+			Tile(Canvas, Mouse, At(IconAt.X, IconAt.Y), FVector2D(Icon * S), UV0, UV1, Tint);
+		}
+		if (bArrows && Atmos)
+		{
+			struct FArrow { double X, Y, U0, V0, U1, V1; };
+			static const FArrow Four[] = {
+				{ -15, 3, 0.7539, 0.1289, 0.8711, 0.2461 },
+				{ 21, 3, 0.8789, 0.0039, 0.9961, 0.1211 },
+				{ 3, -15, 0.7539, 0.0039, 0.8711, 0.1211 },
+				{ 3, 21, 0.8789, 0.1289, 0.9961, 0.2461 },
+			};
+			for (const FArrow& A : Four)
+			{
+				Tile(Canvas, Atmos, At(IconAt.X + A.X, IconAt.Y + A.Y), FVector2D(17.0 * S), FVector2D(A.U0, A.V0), FVector2D(A.U1, A.V1), Tint);
+			}
+		}
+		if (!String.IsEmpty())
+		{
+			Text(Canvas, String, FontInfo, At(TextAt.X, TextAt.Y), Color, S);
+		}
+	}
+}

@@ -206,6 +206,8 @@ pub struct Snapshot {
     pub hand: Option<crate::skin::Posed>,
     /// Animated objects in their pose this frame, by entity id.
     pub posed: Vec<crate::skin::Posed>,
+    /// What the game shows on top of the picture.
+    pub hud: crate::hud::Hud,
 }
 
 /// State that only needs reading once per loaded level.

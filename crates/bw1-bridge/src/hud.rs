@@ -1,0 +1,214 @@
+//! What the game shows on top of the 3D picture: the cinematic bars, subtitles, the
+//! "Continue" prompt and the tooltip by the hand. We read what to show and where;
+//! the renderer draws it in its own font. Positions are in the game's 800×600
+//! screen.
+
+use crate::drydock::Drydock;
+use anyhow::Result;
+
+/// `GGame*`, and its `HelpSystem`.
+const GAME: u32 = 0x00D0_195C;
+const GAME_HELP: u32 = 0x0025_005C;
+/// How far the cinematic bars are in, 0 to 1, as `HelpSystem`'s per-frame update
+/// leaves it (they slide in and out over two seconds).
+const WIDESCREEN: u32 = 0x00EB_9950;
+/// `HelpSystem`'s `HelpText`: the subtitle box (left, top, right, bottom), the
+/// lines (a ring of six `{ wchar_t*, _, style, 0x00RRGGBB }`), how many have been
+/// added, and how far the newest has faded in.
+const HELP_TEXT: u32 = 0x14;
+const TEXT_BOX: u32 = 0x24;
+const TEXT_LINES: u32 = 0x34;
+const TEXT_LINE_SIZE: u32 = 0x10;
+const TEXT_RING: u32 = 6;
+const TEXT_COUNT: u32 = 0x94;
+const TEXT_FADE: u32 = 0xA8;
+const TEXT_SIZE: usize = 0xAC;
+/// The game shows at most this many subtitle lines, each smaller than the one above.
+pub const MAX_LINES: usize = 4;
+const LINE_SCALE: [f32; MAX_LINES] = [1.0, 0.86, 0.86 * 0.93, 0.86 * 0.93 * 0.93];
+/// Head of the list of help prompts `CameraHelp::DrawKeyOrMouse` draws: the tooltip
+/// by the hand and "Continue". Each is `0x140` bytes, the next at `+0x13C`.
+const PROMPTS: u32 = 0x00C5_AFE0;
+const PROMPT_SIZE: usize = 0x140;
+const PROMPT_MODE: usize = 0x14;
+const PROMPT_BUTTON: usize = 0x18;
+const PROMPT_MOUSE: usize = 0x1C;
+const PROMPT_TEXT: usize = 0x20;
+const PROMPT_TEXT_LEN: usize = 0x80;
+const PROMPT_X: usize = 0x120;
+const PROMPT_Y: usize = 0x124;
+const PROMPT_ICON: usize = 0x128;
+const PROMPT_FLAGS: usize = 0x12C;
+const PROMPT_COLOR: usize = 0x130;
+const PROMPT_TINT: usize = 0x134;
+const PROMPT_NEXT: usize = 0x13C;
+/// Prompt flag: placed at the hand rather than at its own x and y.
+pub const AT_HAND: u32 = 0x02;
+/// More prompts than the game ever shows at once.
+pub const MAX_PROMPTS: usize = 4;
+/// Which side of the hand prompts go: set once the hand is in the right third of
+/// the screen, cleared in the left third.
+const PROMPT_LEFT: u32 = 0x00C5_AFE4;
+/// The game's view projection (`LH3DTech::ProjectPoint`), and the hand's 3D object
+/// position (see `hand.rs`).
+const PROJECTION: u32 = 0x00EA_9E40;
+
+#[derive(Clone, Debug, Default, serde::Serialize)]
+pub struct Line {
+    pub text: String,
+    /// 0xAARRGGBB, faded as the game draws it.
+    pub color: u32,
+    /// Text height, in pixels of the 800×600 screen.
+    pub size: f32,
+}
+
+#[derive(Clone, Debug, Default, serde::Serialize)]
+pub struct Prompt {
+    pub text: String,
+    /// Where it is anchored: the hand on screen for [`AT_HAND`], else its own spot.
+    pub x: f32,
+    pub y: f32,
+    pub flags: u32,
+    /// 0 steady, 1 blinking, 2 blinking twice.
+    pub mode: u32,
+    /// The mouse button the picture shows: 1 left, 2 right, 3 both, 4 the middle.
+    pub button: u32,
+    /// The row of mouse pictures, 3 for none.
+    pub mouse: u32,
+    pub icon: u32,
+    /// Text colour and the picture's tint, 0xAARRGGBB, faded.
+    pub color: u32,
+    pub tint: u32,
+    /// Text goes left of the picture (the hand is in the right of the screen).
+    pub left: bool,
+}
+
+#[derive(Clone, Debug, Default, serde::Serialize)]
+pub struct Hud {
+    /// The cinematic bars, 0 (none) to 1 (in).
+    pub bars: f32,
+    /// The subtitle box (left, top, right, bottom); only shown with lines.
+    pub text_box: [i32; 4],
+    /// Newest first: the top line.
+    pub lines: Vec<Line>,
+    pub prompts: Vec<Prompt>,
+}
+
+pub fn read(dd: &mut Drydock, hand: Option<[f32; 3]>) -> Result<Hud> {
+    let mut hud = Hud { bars: f32::from_bits(dd.read_u32(WIDESCREEN)?), ..Default::default() };
+    if !hud.bars.is_finite() {
+        hud.bars = 0.0;
+    }
+    hud.bars = hud.bars.clamp(0.0, 1.0);
+    let game = dd.read_u32(GAME)?;
+    if game != 0 {
+        read_lines(dd, game, &mut hud)?;
+    }
+    read_prompts(dd, hand, &mut hud)?;
+    Ok(hud)
+}
+
+fn read_lines(dd: &mut Drydock, game: u32, hud: &mut Hud) -> Result<()> {
+    let help = dd.read_u32(game + GAME_HELP)?;
+    if help == 0 {
+        return Ok(());
+    }
+    let text = dd.read_u32(help + HELP_TEXT)?;
+    if text == 0 {
+        return Ok(());
+    }
+    let t = dd.read(text, TEXT_SIZE)?;
+    let word = |at: u32| u32::from_le_bytes(t[at as usize..at as usize + 4].try_into().unwrap());
+    let count = word(TEXT_COUNT);
+    if count == 0 {
+        return Ok(());
+    }
+    hud.text_box = std::array::from_fn(|i| word(TEXT_BOX + 4 * i as u32) as i32);
+    let fade = f32::from_bits(word(TEXT_FADE));
+    let fade = if fade.is_finite() { fade.clamp(0.0, 1.0) } else { 1.0 };
+    for (n, scale) in LINE_SCALE.iter().enumerate() {
+        let slot = (count + TEXT_RING * 2 - n as u32) % TEXT_RING;
+        let at = TEXT_LINES + TEXT_LINE_SIZE * slot;
+        let ptr = word(at);
+        if ptr == 0 {
+            break;
+        }
+        let rgb = word(at + 0xC) & 0x00FF_FFFF;
+        // The newest fades in; older ones are dimmer the further down they are.
+        let alpha = if n == 0 { 255.0 * fade } else { 255.0 * scale - 20.0 };
+        hud.lines.push(Line { text: wide(&dd.read(ptr, 512)?), color: rgb | (alpha.clamp(0.0, 255.0) as u32) << 24, size: 20.0 * scale });
+    }
+    Ok(())
+}
+
+fn read_prompts(dd: &mut Drydock, hand: Option<[f32; 3]>, hud: &mut Hud) -> Result<()> {
+    let mut next = dd.read_u32(PROMPTS)?;
+    if next == 0 {
+        return Ok(());
+    }
+    let left = dd.read_u32(PROMPT_LEFT)? != 0;
+    let at_hand = match hand {
+        Some(p) => project(dd, p)?,
+        None => None,
+    };
+    while next != 0 && hud.prompts.len() < MAX_PROMPTS {
+        let b = dd.read(next, PROMPT_SIZE)?;
+        let word = |at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
+        let flags = word(PROMPT_FLAGS);
+        let (x, y) = if flags & AT_HAND != 0 {
+            let Some(p) = at_hand else {
+                next = word(PROMPT_NEXT);
+                continue;
+            };
+            (p[0] + word(PROMPT_X) as i32 as f32, p[1] + word(PROMPT_Y) as i32 as f32)
+        } else {
+            (word(PROMPT_X) as i32 as f32, word(PROMPT_Y) as i32 as f32)
+        };
+        hud.prompts.push(Prompt {
+            text: wide(&b[PROMPT_TEXT..PROMPT_TEXT + 2 * PROMPT_TEXT_LEN]),
+            x,
+            y,
+            flags,
+            mode: word(PROMPT_MODE),
+            button: word(PROMPT_BUTTON),
+            mouse: word(PROMPT_MOUSE),
+            icon: word(PROMPT_ICON),
+            color: word(PROMPT_COLOR),
+            tint: word(PROMPT_TINT),
+            left,
+        });
+        next = word(PROMPT_NEXT);
+    }
+    Ok(())
+}
+
+/// `LH3DTech::ProjectPoint`: a game-space point to the 800×600 screen, whole pixels
+/// as the game has them.
+fn project(dd: &mut Drydock, p: [f32; 3]) -> Result<Option<[f32; 2]>> {
+    let raw = dd.read(PROJECTION, 48)?;
+    let m: [f32; 12] = std::array::from_fn(|i| f32::from_le_bytes(raw[i * 4..i * 4 + 4].try_into().unwrap()));
+    let x = m[0] * p[0] + m[3] * p[1] + m[6] * p[2] + m[9];
+    let y = m[1] * p[0] + m[4] * p[1] + m[7] * p[2] + m[10];
+    let w = m[2] * p[0] + m[5] * p[1] + m[8] * p[2] + m[11];
+    if !(w > 1e-6) || !x.is_finite() || !y.is_finite() {
+        return Ok(None);
+    }
+    Ok(Some([(400.0 + 400.0 * x / w).trunc(), (300.0 - 300.0 * y / w).trunc()]))
+}
+
+/// A NUL-terminated UTF-16 string.
+fn wide(b: &[u8]) -> String {
+    let units: Vec<u16> = b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|&u| u != 0).collect();
+    String::from_utf16_lossy(&units)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wide_stops_at_nul() {
+        let b: Vec<u8> = "Move\0junk".encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+        assert_eq!(wide(&b), "Move");
+    }
+}

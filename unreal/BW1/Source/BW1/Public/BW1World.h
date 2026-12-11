@@ -6,6 +6,7 @@
 #include "GameFramework/Actor.h"
 #include "BW1Bridge.h"
 #include "BW1Posed.h"
+#include "BW1Hud.h"
 #include "BW1World.generated.h"
 
 class ABW1Effect;
@@ -254,6 +255,12 @@ private:
 	FBW1PosedMesh Hand;
 	/** Animated objects, skinned by the bridge, by entity id. */
 	TMap<uint32, FBW1PosedMesh> Posed;
+	/** Subtitles, prompts and bars over the picture, and the game's pictures it draws. */
+	FBW1Hud Hud;
+	UPROPERTY(Transient)
+	TArray<TObjectPtr<UTexture2D>> HudTextures;
+	/** Whether the engine showed its messages before a comparison's screenshot hid them. */
+	bool bCompareScreenMessages = true;
 
 	uint64 LastFrame = 0;
 	FBW1CameraRaw PrevCamera = {};

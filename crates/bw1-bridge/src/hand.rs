@@ -42,6 +42,8 @@ const NO_HAND: u32 = 0x00C4_CCEE;
 /// `LH3DComplexObject` members: the `LH3DObject`'s flags and mesh, then its bones.
 const OBJ_FLAGS2: usize = 0x08;
 const OBJ_MESH: usize = 0x7C;
+/// Where its matrix puts it.
+const OBJ_MATRIX_ORIGIN: u32 = 0x38;
 const COMPLEX_BONES: usize = 0x80;
 const COMPLEX_SIZE: usize = 0x84;
 
@@ -78,6 +80,18 @@ pub fn held(dd: &mut Drydock) -> Result<Option<u32>> {
         return Ok(None);
     }
     Ok(Some(word(HAND_HELD)).filter(|&o| o != 0))
+}
+
+/// Where the hand is, in game space: the prompts by the hand are put there.
+pub fn position(dd: &mut Drydock) -> Result<Option<[f32; 3]>> {
+    let Some(h) = find(dd)? else { return Ok(None) };
+    let complex = u32::from_le_bytes(h[HAND_COMPLEX..HAND_COMPLEX + 4].try_into().unwrap());
+    if complex == 0 {
+        return Ok(None);
+    }
+    let b = dd.read(complex + OBJ_MATRIX_ORIGIN, 12)?;
+    let p: [f32; 3] = std::array::from_fn(|i| f32::from_le_bytes(b[i * 4..i * 4 + 4].try_into().unwrap()));
+    Ok(p.iter().all(|v| v.is_finite()).then_some(p))
 }
 
 /// Where the local player's hand is drawn this frame, if it is.

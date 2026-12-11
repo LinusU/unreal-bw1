@@ -124,6 +124,54 @@ pub struct Bw1Posed {
     pub indices: *const u32,
 }
 
+/// A subtitle line (see [`Bw1Hud`]).
+#[repr(C)]
+pub struct Bw1Line {
+    /// UTF-16, NUL-terminated.
+    pub text: [u16; 256],
+    /// 0xAARRGGBB.
+    pub color: u32,
+    /// Height in pixels of the game's 800×600 screen.
+    pub size: f32,
+}
+
+/// A help prompt: the tooltip by the hand, or "Continue" (see `hud.rs`).
+#[repr(C)]
+pub struct Bw1Prompt {
+    pub text: [u16; 128],
+    pub x: f32,
+    pub y: f32,
+    pub flags: u32,
+    pub mode: u32,
+    pub button: u32,
+    pub mouse: u32,
+    pub icon: u32,
+    pub color: u32,
+    pub tint: u32,
+    pub left: u32,
+}
+
+/// What the game shows over the picture, in its 800×600 screen.
+#[repr(C)]
+pub struct Bw1Hud {
+    /// The cinematic bars, 0 to 1.
+    pub bars: f32,
+    pub text_box: [i32; 4],
+    /// Newest (top) first.
+    pub line_count: u32,
+    pub lines: [Bw1Line; crate::hud::MAX_LINES],
+    pub prompt_count: u32,
+    pub prompts: [Bw1Prompt; crate::hud::MAX_PROMPTS],
+}
+
+fn utf16<const N: usize>(s: &str) -> [u16; N] {
+    let mut out = [0u16; N];
+    for (o, u) in out.iter_mut().take(N - 1).zip(s.encode_utf16()) {
+        *o = u;
+    }
+    out
+}
+
 pub struct Handle {
     runner: Runner,
     entities: Vec<Bw1Entity>,
@@ -136,6 +184,7 @@ pub struct Handle {
     posed_vertices: Vec<Bw1HandVertex>,
     posed_indices: Vec<u32>,
     frame: Option<std::sync::Arc<crate::session::Frame>>,
+    hud: crate::hud::Hud,
 }
 
 fn ue(v: [f32; 3], s: f32) -> [f32; 3] {
@@ -161,6 +210,7 @@ pub unsafe extern "C" fn bw1_start(config_json: *const c_char) -> *mut Handle {
             posed_vertices: Vec::new(),
             posed_indices: Vec::new(),
             frame: None,
+            hud: Default::default(),
         })),
         Err(e) => {
             set_error(format!("bad config: {e}"));
@@ -270,6 +320,7 @@ pub unsafe extern "C" fn bw1_poll(h: *mut Handle, out: *mut Bw1Status) -> i32 {
         h.posed.push((p.id, p.mesh, p.mesh_ptr, v, i));
     }
     out.posed_count = h.posed.len() as u32;
+    h.hud = snap.hud.clone();
     h.hand_vertices.clear();
     h.hand_indices.clear();
     if let Some(hand) = &snap.hand {
@@ -318,6 +369,38 @@ pub unsafe extern "C" fn bw1_hand_vertices(h: *mut Handle) -> *const Bw1HandVert
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bw1_hand_indices(h: *mut Handle) -> *const u32 {
     unsafe { &*h }.hand_indices.as_ptr()
+}
+
+/// What the game showed over its picture as of the last [`bw1_poll`].
+///
+/// # Safety
+/// `h` from [`bw1_start`]; `out` valid for writes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bw1_hud(h: *mut Handle, out: *mut Bw1Hud) {
+    let hud = &unsafe { &*h }.hud;
+    let out = unsafe { &mut *out };
+    out.bars = hud.bars;
+    out.text_box = hud.text_box;
+    out.line_count = hud.lines.len().min(crate::hud::MAX_LINES) as u32;
+    for (o, l) in out.lines.iter_mut().zip(&hud.lines) {
+        *o = Bw1Line { text: utf16(&l.text), color: l.color, size: l.size };
+    }
+    out.prompt_count = hud.prompts.len().min(crate::hud::MAX_PROMPTS) as u32;
+    for (o, p) in out.prompts.iter_mut().zip(&hud.prompts) {
+        *o = Bw1Prompt {
+            text: utf16(&p.text),
+            x: p.x,
+            y: p.y,
+            flags: p.flags,
+            mode: p.mode,
+            button: p.button,
+            mouse: p.mouse,
+            icon: p.icon,
+            color: p.color,
+            tint: p.tint,
+            left: p.left as u32,
+        };
+    }
 }
 
 /// The `i`th animated object of the last [`bw1_poll`]. Returns 0 past the end.
