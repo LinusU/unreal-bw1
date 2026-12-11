@@ -1,4 +1,5 @@
-//! Minimal client for `drydock serve --stdio` (line-delimited JSON requests).
+//! Minimal client for `drydock serve --stdio` (line-delimited JSON requests). The
+//! game translated by Theseus serves the same requests with `serve --stdio`.
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
@@ -12,6 +13,8 @@ pub struct Drydock {
     stdout: BufReader<ChildStdout>,
     next_id: u64,
     line: String,
+    /// The server's file name, for errors.
+    name: String,
     /// Bytes returned by `memory.read` so far (each one is sent as two hex digits).
     pub bytes_read: u64,
 }
@@ -27,7 +30,8 @@ impl Drydock {
             .with_context(|| format!("starting {}", binary.display()))?;
         let stdin = child.stdin.take().unwrap();
         let stdout = BufReader::new(child.stdout.take().unwrap());
-        Ok(Self { child, stdin, stdout, next_id: 1, line: String::new(), bytes_read: 0 })
+        let name = binary.file_name().map_or_else(|| "drydock".into(), |n| n.to_string_lossy().into_owned());
+        Ok(Self { child, stdin, stdout, next_id: 1, line: String::new(), name, bytes_read: 0 })
     }
 
     pub fn call(&mut self, method: &str, params: Value) -> Result<Value> {
@@ -38,11 +42,11 @@ impl Drydock {
         self.stdin.flush()?;
         self.line.clear();
         if self.stdout.read_line(&mut self.line)? == 0 {
-            bail!("drydock exited");
+            bail!("{} exited", self.name);
         }
-        let mut resp: Value = serde_json::from_str(&self.line).context("drydock reply is not JSON")?;
+        let mut resp: Value = serde_json::from_str(&self.line).with_context(|| format!("{} reply is not JSON", self.name))?;
         if let Some(err) = resp.get("error") {
-            return Err(anyhow!("drydock {method}: {err}"));
+            return Err(anyhow!("{} {method}: {err}", self.name));
         }
         Ok(resp["result"].take())
     }

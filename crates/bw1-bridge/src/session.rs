@@ -1,4 +1,4 @@
-//! A running game: Drydock child process plus the state reader.
+//! A running game: a Drydock or Theseus child process plus the state reader.
 
 use crate::drydock::Drydock;
 use crate::game::{Reader, Snapshot};
@@ -10,15 +10,23 @@ use std::path::PathBuf;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Config {
     /// The `drydock` binary.
-    pub drydock: PathBuf,
+    #[serde(default)]
+    pub drydock: Option<PathBuf>,
+    /// The game translated by Theseus (`out/bw1` there), to run instead of
+    /// Drydock. It runs natively and so much faster, but cannot save or
+    /// restore checkpoints.
+    #[serde(default)]
+    pub theseus: Option<PathBuf>,
     /// Game installation directory (mounted read-only as `C:\GAME`).
     pub root: PathBuf,
     /// The executable; v1.20 (`runblack-decrypted.exe` from bw1-decomp) is the
-    /// version whose memory layout `game.rs` knows.
+    /// version whose memory layout `game.rs` knows. Theseus has it built in.
+    #[serde(default)]
     pub exe: PathBuf,
     #[serde(default)]
     pub reg: Vec<PathBuf>,
-    /// Persist guest file and registry writes (profiles, saves) here.
+    /// Persist guest file and registry writes (profiles, saves) here. Drydock
+    /// and Theseus keep them differently, so give each its own.
     #[serde(default)]
     pub overlay: Option<PathBuf>,
     /// Start from a Drydock checkpoint instead of process start.
@@ -37,12 +45,15 @@ pub struct Config {
     /// Display refresh rate for the guest. The game draws one frame per vertical
     /// blank, and each frame's transform and lighting is emulated, so a lower rate
     /// makes the game run faster. We interpolate between snapshots anyway.
+    /// Drydock only: under Theseus the game draws as often as it can.
     #[serde(default)]
     pub refresh_hz: Option<u32>,
 }
 
 pub struct Session {
     pub dd: Drydock,
+    /// Whether the guest can be saved to a checkpoint (Drydock can, Theseus not).
+    checkpoints: bool,
     reader: Reader,
     land: String,
     pub frames: u64,
@@ -82,7 +93,12 @@ pub struct CursorSet {
 
 impl Session {
     pub fn open(cfg: &Config) -> Result<Self> {
-        let mut dd = Drydock::spawn(&cfg.drydock)?;
+        let (binary, halt_report) = match (&cfg.theseus, &cfg.drydock) {
+            (Some(theseus), _) => (theseus, "theseus-halt.json"),
+            (None, Some(drydock)) => (drydock, "drydock-halt.json"),
+            (None, None) => anyhow::bail!("the config names neither drydock nor theseus"),
+        };
+        let mut dd = Drydock::spawn(binary)?;
         let mut p = json!({
             "exe": cfg.exe,
             "root": cfg.root,
@@ -101,7 +117,7 @@ impl Session {
         if let Some(hz) = cfg.refresh_hz {
             p["refresh_hz"] = json!(hz);
         }
-        let opened = dd.call("open", p).context("opening the game in drydock")?;
+        let opened = dd.call("open", p).with_context(|| format!("opening the game in {}", binary.display()))?;
         let state = dd.call("state", json!({}))?;
         let mut reader = Reader::default();
         if let Some(path) = &cfg.meshes {
@@ -109,6 +125,7 @@ impl Session {
         }
         Ok(Self {
             dd,
+            checkpoints: cfg.theseus.is_none(),
             reader,
             land: String::new(),
             frames: state["frames_presented"].as_u64().unwrap_or(0),
@@ -116,7 +133,7 @@ impl Session {
             screen: (800, 600),
             ended: None,
             halt: None,
-            halt_report: cfg.overlay.as_ref().and_then(|o| Some(o.parent()?.join("drydock-halt.json"))),
+            halt_report: cfg.overlay.as_ref().and_then(|o| Some(o.parent()?.join(halt_report))),
             hooked: false,
             drive: None,
             link: Default::default(),
@@ -230,6 +247,12 @@ impl Session {
     /// The frame the game last presented, as RGBA8.
     pub fn frame(&mut self) -> Result<Frame> {
         let r = self.dd.call("screenshot", json!({}))?;
+        // Theseus sends the pixels as they are.
+        if let Some(rgba) = r["rgba_base64"].as_str() {
+            let (width, height) = (r["width"].as_u64().context("screenshot: no width")? as u32, r["height"].as_u64().context("screenshot: no height")? as u32);
+            self.screen = (width, height);
+            return Ok(Frame { width, height, rgba: crate::drydock::decode_base64(rgba)? });
+        }
         let png = crate::drydock::decode_base64(r["png_base64"].as_str().context("screenshot: no png_base64")?)?;
         let mut dec = png::Decoder::new(std::io::Cursor::new(png));
         dec.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
@@ -247,15 +270,20 @@ impl Session {
     }
 
     pub fn screenshot(&mut self, path: &std::path::Path) -> Result<()> {
-        let r = self.dd.call("screenshot", json!({ "path": path }))?;
-        if let (Some(w), Some(h)) = (r["width"].as_u64(), r["height"].as_u64()) {
-            self.screen = (w as u32, h as u32);
-        }
+        let frame = self.frame()?;
+        let mut enc = png::Encoder::new(std::io::BufWriter::new(std::fs::File::create(path)?), frame.width, frame.height);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        enc.write_header()?.write_image_data(&frame.rgba)?;
         Ok(())
     }
 
+    /// Save a checkpoint of the guest to `path`. Under Theseus, which cannot,
+    /// this does nothing.
     pub fn checkpoint(&mut self, path: &std::path::Path, label: &str) -> Result<()> {
-        self.dd.call("checkpoint.save", json!({ "path": path, "label": label }))?;
+        if self.checkpoints {
+            self.dd.call("checkpoint.save", json!({ "path": path, "label": label }))?;
+        }
         Ok(())
     }
 }

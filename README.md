@@ -1,7 +1,8 @@
 # unreal-bw1
 
 A modern renderer for Black & White (2001). The original game runs headless in
-[Drydock](../drydock86); every frame we read the camera and the visible objects
+[Drydock](../drydock86), or translated to native code by [Theseus](../theseus)
+(see [Running on Theseus](#running-on-theseus)); every frame we read the camera and the visible objects
 out of its memory and draw them in Unreal Engine 5 with Lumen, Nanite, a
 Landscape for the island and a single-layer-water sea. Mouse, wheel and keyboard
 input in the Unreal window is forwarded to the game.
@@ -13,7 +14,7 @@ The ground materials in `assets/terrain` are generated, not the game's.
 
 - `crates/bw1-formats`: parsers for `.lnd` (land), LiOnHeAd packs (`.g3d`) and L3D meshes.
 - `crates/bw1-tool`: the `bw1` CLI that exports land and meshes, readies textures for an upscaler, and `probe` for checking memory reads against a screenshot.
-- `crates/bw1-bridge`: runs Drydock on a background thread, reads game state, and exposes a C ABI (`libbw1_bridge.dylib`) that Unreal loads.
+- `crates/bw1-bridge`: runs the game in Drydock or Theseus on a background thread, reads game state, and exposes a C ABI (`libbw1_bridge.dylib`) that Unreal loads.
 - `unreal/BW1`: the UE 5.9 project. `BW1` (runtime) mirrors the game; `BW1Editor` has the `BW1Import` commandlet that builds the map.
 - `assets/terrain`: the ground materials the island is drawn with. See [Terrain](#terrain).
 - `game/`: the DirectX registry key the game checks for, and an example config.
@@ -62,7 +63,8 @@ The ground materials in `assets/terrain` are generated, not the game's.
 Press Cmd+P to save the game's own frame and our render of the same frame to
 `local/compare/<time>/`: `original.png`, `renderer.png`, `side-by-side.png`, and
 `info.json` with the camera, the cursor position and every object drawn, and
-`checkpoint.ddck`, a Drydock checkpoint of the game at that frame (about 50 MB).
+`checkpoint.ddck`, a Drydock checkpoint of the game at that frame (about 50 MB;
+not under Theseus, which has no checkpoints).
 The game is paused while the lighting settles, up to about two seconds.
 
 Add `-BW1Replay=<that folder> -RenderOffscreen` to the `-game` command line to
@@ -75,6 +77,34 @@ to run the game on from that moment, from its `checkpoint.ddck`. With
 `-BW1Capture=<seconds>` as well, it saves a new comparison that long after the
 game is in a land, as Cmd+P would, and quits: a check of a fix that needs the
 running game, in about ten seconds.
+
+## Running on Theseus
+
+Theseus translates the game and the DLLs it loads into Rust, so it runs natively
+instead of emulated: much faster than Drydock, but with no checkpoints, so
+`restore` and `-BW1Restore` are Drydock's alone. It needs the `lu-bw1` branch of
+Theseus or later.
+
+1. Translate the v1.20 exe, with the DLLs from your install, and build it (the
+   build is large, and takes a while):
+
+   ```bash
+   (cd ../theseus && out/bw1/translate.sh /path/to/runblack-decrypted.exe /path/to/black-and-white)
+   ```
+
+   ```bash
+   (cd ../theseus && cargo build --release --manifest-path out/bw1/Cargo.toml)
+   ```
+
+2. In `local/bw1.json`, put `"theseus": "/path/to/theseus/out/bw1/target/release/bw1"` in
+   place of `drydock`, and give it an `overlay` of its own, since it keeps the
+   game's writes as plain files: `local/theseus-overlay`. Saves made under
+   Drydock are not seen there. `exe` and `refresh_hz` are not used: the exe is
+   built in, and the game draws as often as it can. A new profile starts with
+   the name prompt, so the first boot needs a name typed in.
+
+The game runs headless, held at each frame it presents until the bridge has read
+it, with its clock stopped meanwhile, as under Drydock.
 
 ## How it maps
 
