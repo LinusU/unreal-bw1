@@ -39,11 +39,21 @@ pub fn to_unreal(p: [f32; 3], scale: f32) -> [f32; 3] {
 /// Submeshes with a build status (scaffolding) are left out: they belong to a
 /// building only while it is being built.
 pub fn bake(mesh: &l3d::Mesh) -> Vec<Section> {
+    bake_status(mesh, 0)
+}
+
+/// Like [`bake`], but of the parts shown in one state of a building: 0 is the
+/// building itself, 1 the scaffolding while it is built.
+pub fn bake_status(mesh: &l3d::Mesh, status: u32) -> Vec<Section> {
     let mut out = Vec::new();
     // Bit 0 of the LOD mask is the closest range. Meshes with levels of detail
     // (bushes) list the coarsest, a flat card, first.
-    let closest: Vec<&l3d::Submesh> = mesh.submeshes.iter().filter(|s| s.lod_mask() & 1 != 0 && s.status() == 0).collect();
-    let chosen: Vec<&l3d::Submesh> = if closest.is_empty() { mesh.submeshes.iter().take(1).collect() } else { closest };
+    let closest: Vec<&l3d::Submesh> = mesh.submeshes.iter().filter(|s| s.lod_mask() & 1 != 0 && s.status() == status).collect();
+    let chosen: Vec<&l3d::Submesh> = match (closest.is_empty(), status) {
+        (false, _) => closest,
+        (true, 0) => mesh.submeshes.iter().take(1).collect(),
+        (true, _) => return out,
+    };
     for sub in chosen {
         let bone_mats = bone_matrices(&sub.bones);
         for prim in &sub.primitives {
@@ -135,6 +145,9 @@ pub struct MeshEntry {
     pub boned: bool,
     /// [`l3d::Mesh::signature`]: how the bridge recognises meshes outside the pack.
     pub signature: String,
+    /// The index of its scaffolding, for a building that has some.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scaffold: Option<usize>,
 }
 
 #[derive(Serialize, PartialEq, Clone)]
@@ -181,6 +194,8 @@ pub fn mesh_names(header: &str) -> BTreeMap<usize, String> {
 
 /// Index of the first standalone mesh (files outside `AllMeshes.g3d`).
 pub const FIRST_FILE_MESH: usize = 1000;
+/// A building's scaffolding is this much after the building.
+pub const FIRST_SCAFFOLD: usize = 10000;
 
 pub fn export(g3d: &Path, header: Option<&Path>, out: &Path) -> Result<Vec<MeshEntry>> {
     let p = pack::Pack::parse(&std::fs::read(g3d)?)?;
@@ -315,7 +330,17 @@ impl Exporter<'_> {
     }
 
     fn add(&mut self, i: usize, name: String, mesh: &l3d::Mesh) -> Result<()> {
-        let sections = bake(mesh);
+        let scaffold = bake_status(mesh, 1);
+        let at = self.entries.len();
+        self.add_sections(i, name.clone(), mesh, bake(mesh), mesh.signature())?;
+        if !scaffold.is_empty() {
+            self.add_sections(FIRST_SCAFFOLD + i, format!("{name}_SCAFFOLD"), mesh, scaffold, String::new())?;
+            self.entries[at].scaffold = Some(FIRST_SCAFFOLD + i);
+        }
+        Ok(())
+    }
+
+    fn add_sections(&mut self, i: usize, name: String, mesh: &l3d::Mesh, sections: Vec<Section>, signature: String) -> Result<()> {
         let mut materials: Vec<MaterialEntry> = Vec::new();
         let mut buf = Vec::new();
         buf.extend_from_slice(b"BWM1");
@@ -362,7 +387,8 @@ impl Exporter<'_> {
             min: lo,
             max: hi,
             boned: mesh.submeshes.iter().any(|s| s.has_bones()),
-            signature: mesh.signature(),
+            signature,
+            scaffold: None,
         });
         Ok(())
     }
