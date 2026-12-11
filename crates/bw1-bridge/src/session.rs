@@ -138,6 +138,7 @@ impl Session {
         }
         snap.land = land;
         snap.camera = Reader::camera(&mut self.dd)?;
+        snap.sky = Reader::sky(&mut self.dd)?;
         snap.entities = self.reader.entities(&mut self.dd)?;
         Ok(snap)
     }

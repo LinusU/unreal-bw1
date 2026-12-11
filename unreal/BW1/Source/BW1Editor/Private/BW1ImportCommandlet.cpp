@@ -1,18 +1,11 @@
 #include "BW1ImportCommandlet.h"
 
+#include "BW1Sky.h"
 #include "BW1World.h"
-#include "Components/DirectionalLightComponent.h"
-#include "Components/ExponentialHeightFogComponent.h"
-#include "Components/SkyAtmosphereComponent.h"
-#include "Components/SkyLightComponent.h"
 #include "Components/StaticMeshComponent.h"
-#include "Components/VolumetricCloudComponent.h"
 #include "Dom/JsonObject.h"
 #include "Editor.h"
-#include "Engine/DirectionalLight.h"
-#include "Engine/ExponentialHeightFog.h"
 #include "Engine/PostProcessVolume.h"
-#include "Engine/SkyLight.h"
 #include "Engine/StaticMesh.h"
 #include "Engine/StaticMeshActor.h"
 #include "Engine/Texture2D.h"
@@ -41,7 +34,10 @@
 #include "Materials/MaterialExpressionVertexInterpolator.h"
 #include "Materials/MaterialExpressionVertexNormalWS.h"
 #include "Materials/MaterialExpressionPixelDepth.h"
+#include "Materials/MaterialExpressionAdd.h"
 #include "Materials/MaterialExpressionScalarParameter.h"
+#include "Materials/MaterialExpressionSkyAtmosphereLightIlluminance.h"
+#include "Materials/MaterialExpressionSkyAtmosphereViewLuminance.h"
 #include "Materials/MaterialExpressionSingleLayerWaterMaterialOutput.h"
 #include "Materials/MaterialExpressionTextureCoordinate.h"
 #include "Materials/MaterialExpressionTextureSampleParameter2D.h"
@@ -1241,6 +1237,106 @@ return saturate(float2(Tufts, Stones));
 		return M;
 	}
 
+	/** What the night adds to the sky: the moon in its phase, and stars. */
+	const TCHAR* NightShader = TEXT(R"(
+struct FBW1Night
+{
+	float Hash(float3 P)
+	{
+		P = frac(P * 0.3183099 + 0.1) * 17.0;
+		return frac(P.x * P.y * P.z * (P.x + P.y + P.z));
+	}
+	float Noise(float2 P)
+	{
+		float2 I = floor(P), F = P - I;
+		F = F * F * (3 - 2 * F);
+		return lerp(lerp(Hash(float3(I, 7)), Hash(float3(I + float2(1, 0), 7)), F.x),
+			lerp(Hash(float3(I + float2(0, 1), 7)), Hash(float3(I + float2(1, 1), 7)), F.x), F.y);
+	}
+};
+FBW1Night S;
+float3 V = -normalize(ToCamera);
+float3 Out = 0;
+
+// The moon is a ball lit from one side: how far round says how much of it shows lit.
+// It is drawn several times its real size, as the game's is.
+float3 M = normalize(MoonDirection);
+float3 Right = normalize(cross(float3(0, 0, 1), M));
+float3 Up = cross(M, Right);
+float2 Q = float2(dot(V, Right), dot(V, Up)) / sin(radians(1.7));
+float R2 = dot(Q, Q);
+float Facing = step(0, dot(V, M));
+float Disc = Facing * (1 - smoothstep(0.94, 1.0, R2));
+float3 N = float3(Q, sqrt(saturate(1 - R2)));
+float Phase = acos(clamp(2 * MoonLit - 1, -1, 1));
+float Lit = smoothstep(-0.04, 0.22, dot(N, float3(sin(Phase), 0, cos(Phase))));
+float Seas = 0.6 * S.Noise(Q * 2.2 + 3.1) + 0.4 * S.Noise(Q * 5.3 + 8.7);
+float3 Face = lerp(float3(0.50, 0.55, 0.66), float3(1.0, 0.97, 0.90), smoothstep(0.35, 0.65, Seas));
+Out += MoonGlow * Disc * (0.02 + Lit) * Face * 1.1 * (0.55 + 0.45 * N.z);
+Out += MoonGlow * Facing * float3(0.45, 0.6, 1) * (0.12 * pow(saturate(dot(V, M)), 3000) + 0.02 * pow(saturate(dot(V, M)), 200)) * (0.3 + 0.7 * MoonLit);
+
+// Stars: at most one to each cell of a grid the sky cuts through, most of them faint.
+float3 P = V * 170;
+float3 Cell = floor(P);
+float H = S.Hash(Cell);
+float3 At = 0.5 + 0.6 * (float3(S.Hash(Cell + 11.3), S.Hash(Cell + 23.7), S.Hash(Cell + 37.1)) - 0.5);
+float Star = pow(H, 22) * smoothstep(0.13, 0.02, length(P - Cell - At));
+float Twinkle = 0.75 + 0.25 * sin(T * (1.5 + 5 * S.Hash(Cell + 5.1)) + 40 * H);
+float3 Tint = lerp(float3(1, 0.82, 0.66), float3(0.72, 0.84, 1), S.Hash(Cell + 3.3));
+// They fade into the thicker air near the horizon, and the moon hides those behind it.
+Out += Stars * Star * Twinkle * Tint * 14 * smoothstep(0.0, 0.25, V.z) * (1 - Disc);
+return Out;
+)");
+
+	/**
+	 * The sky dome's material. A scene with one leaves the sky to it, so it shows the
+	 * air's own light and the sun's disc as the engine works them out, and adds the
+	 * night. ABW1Sky sets the parameters from the time of day.
+	 */
+	UMaterial* MakeSkyMaterial()
+	{
+		UMaterial* M = NewAsset<UMaterial>(FString(Root) / TEXT("Materials"), TEXT("M_Sky"));
+		M->SetShadingModel(MSM_Unlit);
+		M->BlendMode = BLEND_Opaque;
+		M->TwoSided = true;
+		M->bIsSky = true;
+
+		auto* Air = Expr<UMaterialExpressionSkyAtmosphereViewLuminance>(M, -700, -300);
+		auto* SunDisc = Expr<UMaterialExpressionSkyAtmosphereLightDiskLuminance>(M, -700, -150);
+		SunDisc->LightIndex = 0;
+
+		auto* ToCamera = Expr<UMaterialExpressionCameraVectorWS>(M, -1100, 50);
+		auto* MoonDirection = Expr<UMaterialExpressionVectorParameter>(M, -1100, 200);
+		MoonDirection->ParameterName = TEXT("MoonDirection");
+		MoonDirection->DefaultValue = FLinearColor(0.f, 0.f, -1.f);
+		auto Scalar = [M](const TCHAR* Name, int32 Y)
+		{
+			auto* P = Expr<UMaterialExpressionScalarParameter>(M, -1100, Y);
+			P->ParameterName = Name;
+			P->DefaultValue = 0.f;
+			return P;
+		};
+		auto* Time = Expr<UMaterialExpressionTime>(M, -1100, 800);
+		auto* Night = Custom(M, -700, 100, NightShader, CMOT_Float3,
+			{ TEXT("ToCamera"), TEXT("MoonDirection"), TEXT("MoonLit"), TEXT("MoonGlow"), TEXT("Stars"), TEXT("T") });
+		UMaterialExpression* const NightInputs[] = { ToCamera, MoonDirection, Scalar(TEXT("MoonLit"), 350), Scalar(TEXT("MoonGlow"), 500), Scalar(TEXT("Stars"), 650), Time };
+		for (int32 i = 0; i < UE_ARRAY_COUNT(NightInputs); ++i)
+		{
+			Night->Inputs[i].Input.Connect(0, NightInputs[i]);
+		}
+
+		auto* Day = Expr<UMaterialExpressionAdd>(M, -400, -250);
+		Day->A.Connect(0, Air);
+		Day->B.Connect(0, SunDisc);
+		auto* All = Expr<UMaterialExpressionAdd>(M, -200, -100);
+		All->A.Connect(0, Day);
+		All->B.Connect(0, Night);
+		UMaterialEditingLibrary::ConnectMaterialProperty(All, TEXT(""), MP_EmissiveColor);
+		UMaterialEditingLibrary::RecompileMaterial(M);
+		Save(M);
+		return M;
+	}
+
 	/** An additive, unlit material for glows. */
 	UMaterial* NewGlowMaterial(const FString& Name)
 	{
@@ -1660,6 +1756,7 @@ int32 UBW1ImportCommandlet::Main(const FString& Params)
 	Imp.Masters[int32(EObjectBlend::Translucent)] = MakeObjectMaterial(TEXT("M_ObjectTranslucent"), EObjectBlend::Translucent);
 	Imp.Masters[int32(EObjectBlend::Additive)] = MakeObjectMaterial(TEXT("M_ObjectAdditive"), EObjectBlend::Additive);
 	UMaterial* Water = MakeWaterMaterial();
+	UMaterial* SkyMaterial = MakeSkyMaterial();
 	MakeMoteMaterial();
 	MakeBeamMaterial();
 
@@ -1738,24 +1835,12 @@ int32 UBW1ImportCommandlet::Main(const FString& Params)
 			Bounds.Min.X, Bounds.Max.X, Bounds.Min.Y, Bounds.Max.Y, Bounds.Min.Z, Bounds.Max.Z);
 	}
 
-	// Sky, sun and atmosphere (all dynamic, for Lumen).
-	ADirectionalLight* Sun = World->SpawnActor<ADirectionalLight>(FVector(0, 0, 100000), FRotator(-38.f, 35.f, 0.f));
-	Sun->SetActorLabel(TEXT("Sun"));
-	UDirectionalLightComponent* SunC = CastChecked<UDirectionalLightComponent>(Sun->GetLightComponent());
-	SunC->SetMobility(EComponentMobility::Movable);
-	SunC->SetIntensity(9.f);
-	SunC->SetAtmosphereSunLight(true);
-	SunC->SetDynamicShadowDistanceMovableLight(40000.f);
-	World->SpawnActor<ASkyAtmosphere>()->SetActorLabel(TEXT("SkyAtmosphere"));
-	ASkyLight* Sky = World->SpawnActor<ASkyLight>();
-	Sky->SetActorLabel(TEXT("SkyLight"));
-	Sky->GetLightComponent()->SetMobility(EComponentMobility::Movable);
-	Sky->GetLightComponent()->bRealTimeCapture = true;
-	AExponentialHeightFog* Fog = World->SpawnActor<AExponentialHeightFog>(FVector(0, 0, SeaLevel), FRotator::ZeroRotator);
-	Fog->SetActorLabel(TEXT("HeightFog"));
-	Fog->GetComponent()->SetFogDensity(0.004f);
-	Fog->GetComponent()->SetVolumetricFog(true);
-	World->SpawnActor<AVolumetricCloud>()->SetActorLabel(TEXT("Clouds"));
+	// The sky at the game's time of day: sun, moon, stars, air, clouds and haze, all
+	// dynamic. It stands at sea level, which is where its haze is thickest.
+	ABW1Sky* Sky = World->SpawnActor<ABW1Sky>(FVector(0, 0, SeaLevel), FRotator::ZeroRotator);
+	Sky->SetActorLabel(TEXT("Sky"));
+	Sky->DomeMaterial = SkyMaterial;
+	Sky->Dome->SetMaterial(0, SkyMaterial);
 	APostProcessVolume* Post = World->SpawnActor<APostProcessVolume>();
 	Post->SetActorLabel(TEXT("PostProcess"));
 	Post->bUnbound = true;

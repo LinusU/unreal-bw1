@@ -42,6 +42,7 @@ pub fn run(a: ProbeArgs) -> Result<()> {
         t1 - t0,
         t2 - t1
     );
+    println!("  sky {:?} darkness {:.2}", snap.sky, snap.sky.darkness());
     let mut by_type = std::collections::BTreeMap::<u32, (usize, Vec<i32>)>::new();
     for e in &snap.entities {
         let v = by_type.entry(e.object_type).or_default();

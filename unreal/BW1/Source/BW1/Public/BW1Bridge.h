@@ -29,6 +29,20 @@ extern "C"
 		float Origin[3];
 	};
 
+	/** The game's time of day. */
+	struct FBW1SkyRaw
+	{
+		/** Hour of the day, 0 to 24. */
+		float Hour;
+		/** Hours from midnight, on either side of it: night until, dusk from, dusk until, full day from. */
+		float Night;
+		float DuskStart;
+		float DuskEnd;
+		float Day;
+		/** How much of the moon is lit, 0 to 1. */
+		float Moon;
+	};
+
 	struct FBW1StatusRaw
 	{
 		uint64 Frame;
@@ -37,6 +51,7 @@ extern "C"
 		uint32 EntityCount;
 		uint32 InGame;
 		FBW1CameraRaw Camera;
+		FBW1SkyRaw Sky;
 	};
 }
 

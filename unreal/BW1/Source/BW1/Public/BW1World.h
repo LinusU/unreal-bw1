@@ -8,6 +8,7 @@
 #include "BW1World.generated.h"
 
 class ABW1Effect;
+class ABW1Sky;
 class UCameraComponent;
 class UInstancedStaticMeshComponent;
 class UMaterialInterface;
@@ -77,19 +78,12 @@ public:
 	FString CompareDirectory = TEXT("../../local/compare");
 
 	/**
-	 * The picture's exposure in stops. It is fixed: adapting to the view brightened
-	 * the game's dark, saturated land until it washed out.
+	 * The picture's exposure by day, in stops. It does not adapt to the view, which
+	 * brightened the game's dark, saturated land until it washed out: only the sky's
+	 * time of day moves it (see ABW1Sky, which also holds the sun's and sky's light).
 	 */
 	UPROPERTY(EditAnywhere, Config, Category = "Black & White|Light")
 	float Exposure = -0.6f;
-
-	/** Multiplier on the map's sun. */
-	UPROPERTY(EditAnywhere, Config, Category = "Black & White|Light")
-	float SunScale = 1.f;
-
-	/** Multiplier on the map's sky light, which fills what the sun misses. */
-	UPROPERTY(EditAnywhere, Config, Category = "Black & White|Light")
-	float SkyScale = 1.8f;
 
 	/** Colour saturation, 1 being unchanged. */
 	UPROPERTY(EditAnywhere, Config, Category = "Black & White|Light")
@@ -137,6 +131,7 @@ private:
 	void SaveCompare(int32 Width, int32 Height, const TArray<FColor>& Rendered);
 	void FinishCompare(const FString& Message);
 	void ApplyCamera(const FBW1CameraRaw& Cam, float Alpha);
+	/** Set the picture's exposure and saturation for the sky's time of day. */
 	void ApplyLight();
 	void ApplyEntities(TConstArrayView<FBW1EntityRaw> Entities);
 	/** Spawn, move and remove the glows that belong to some of these entities. */
@@ -150,6 +145,9 @@ private:
 	void DrapeOverTerrain(UInstancedStaticMeshComponent* Component);
 
 	TUniquePtr<FBW1Bridge> Bridge;
+	/** The map's sky, which shows the game's time of day. */
+	UPROPERTY(Transient)
+	TObjectPtr<ABW1Sky> Sky;
 	TMap<int32, TObjectPtr<UInstancedStaticMeshComponent>> MeshComponents;
 	/** By entity id. */
 	UPROPERTY(Transient)

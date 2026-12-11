@@ -46,6 +46,22 @@ pub struct Bw1Entity {
     pub origin: [f32; 3],
 }
 
+/// The game's time of day (see [`crate::game::Sky`]).
+#[repr(C)]
+#[derive(Default)]
+pub struct Bw1Sky {
+    /// Hour of the day, 0 to 24.
+    pub hour: f32,
+    /// Hours from midnight, on either side of it: night until, dusk from, dusk
+    /// until, full day from.
+    pub night: f32,
+    pub dusk_start: f32,
+    pub dusk_end: f32,
+    pub day: f32,
+    /// How much of the moon is lit, 0 to 1.
+    pub moon: f32,
+}
+
 #[repr(C)]
 #[derive(Default)]
 pub struct Bw1Status {
@@ -56,6 +72,7 @@ pub struct Bw1Status {
     pub entity_count: u32,
     pub in_game: u32,
     pub camera: Bw1Camera,
+    pub sky: Bw1Sky,
 }
 
 pub struct Handle {
@@ -137,6 +154,15 @@ pub unsafe extern "C" fn bw1_poll(h: *mut Handle, out: *mut Bw1Status) -> i32 {
         focus: ue(snap.camera.focus, 100.0),
         fov_deg: snap.camera.fov.to_degrees(),
         near_cm: snap.camera.near * 100.0,
+    };
+    let sky = &snap.sky;
+    out.sky = Bw1Sky {
+        hour: sky.hour,
+        night: sky.night,
+        dusk_start: sky.dusk_start,
+        dusk_end: sky.dusk_end,
+        day: sky.day,
+        moon: sky.moon,
     };
     h.entities.clear();
     for e in &snap.entities {

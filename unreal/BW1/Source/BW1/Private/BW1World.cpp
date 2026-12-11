@@ -1,16 +1,13 @@
 #include "BW1World.h"
 
 #include "BW1Effect.h"
+#include "BW1Sky.h"
 
 #include "HAL/IConsoleManager.h"
 #include "Kismet/KismetSystemLibrary.h"
 
 #include "Camera/CameraComponent.h"
 #include "Components/InstancedStaticMeshComponent.h"
-#include "Components/LightComponent.h"
-#include "Components/SkyLightComponent.h"
-#include "Engine/DirectionalLight.h"
-#include "Engine/SkyLight.h"
 #include "EngineUtils.h"
 #include "Dom/JsonObject.h"
 #include "Serialization/JsonReader.h"
@@ -60,6 +57,14 @@ void ABW1World::BeginPlay()
 {
 	Super::BeginPlay();
 	Active = this;
+	for (TActorIterator<ABW1Sky> It(GetWorld()); It; ++It)
+	{
+		Sky = *It;
+	}
+	if (!Sky)
+	{
+		UE_LOG(LogBW1, Warning, TEXT("This map has no sky: run the BW1Import commandlet again for the time of day"));
+	}
 	ApplyLight();
 	if (MaxFPS > 0.f)
 	{
@@ -118,19 +123,9 @@ void ABW1World::ApplyLight()
 	Post.bOverride_AutoExposureApplyPhysicalCameraExposure = true;
 	Post.AutoExposureApplyPhysicalCameraExposure = false;
 	Post.bOverride_AutoExposureBias = true;
-	Post.AutoExposureBias = Exposure;
+	Post.AutoExposureBias = Exposure + (Sky ? Sky->GetExposure() : 0.f);
 	Post.bOverride_ColorSaturation = true;
 	Post.ColorSaturation = FVector4(Saturation, Saturation, Saturation, 1.0);
-	for (TActorIterator<ADirectionalLight> It(GetWorld()); It; ++It)
-	{
-		ULightComponent* Light = It->GetLightComponent();
-		Light->SetIntensity(Light->Intensity * SunScale);
-	}
-	for (TActorIterator<ASkyLight> It(GetWorld()); It; ++It)
-	{
-		USkyLightComponent* Light = It->GetLightComponent();
-		Light->SetIntensity(Light->Intensity * SkyScale);
-	}
 }
 
 void ABW1World::EndPlay(const EEndPlayReason::Type Reason)
@@ -205,6 +200,10 @@ void ABW1World::Tick(float DeltaSeconds)
 			CameraBlendStart = Now;
 			LastFrame = Status.Frame;
 			ApplyEntities(Entities);
+			if (Sky)
+			{
+				Sky->SetTime(Status.Sky, /*bAtOnce=*/false);
+			}
 		}
 		if (bHeld && Poll == EBW1Poll::Running)
 		{
@@ -232,14 +231,15 @@ void ABW1World::Tick(float DeltaSeconds)
 	}
 	TickCompare();
 	TickReplay();
+	ApplyLight();
 
 	// Kept out of comparison screenshots.
 	if (GEngine && Compare == ECompare::Idle && (bShowStats || !Error.IsEmpty()))
 	{
 		const FString Text = !Error.IsEmpty()
 			? FString::Printf(TEXT("Black & White bridge: %s"), *Error)
-			: FString::Printf(TEXT("B&W frame %llu  t=%.1fs  speed %.2fx  objects %u%s"), Status.Frame, Status.VirtualSeconds,
-				Status.Speed, Status.EntityCount, Status.InGame ? TEXT("") : TEXT("  (loading)"));
+			: FString::Printf(TEXT("B&W frame %llu  t=%.1fs  speed %.2fx  objects %u  hour %.1f%s"), Status.Frame, Status.VirtualSeconds,
+				Status.Speed, Status.EntityCount, Sky ? Sky->GetTime().Hour : Status.Sky.Hour, Status.InGame ? TEXT("") : TEXT("  (loading)"));
 		GEngine->AddOnScreenDebugMessage(int32(GetUniqueID()), 0.f, Error.IsEmpty() ? FColor::White : FColor::Red, Text);
 	}
 }
@@ -729,10 +729,14 @@ void ABW1World::SaveCompare(int32 Width, int32 Height, const TArray<FColor>& Ren
 
 	// What was on screen, to trace a visual problem to a mesh. Positions are Unreal cm.
 	const FBW1CameraRaw& Cam = Status.Camera;
+	const FBW1SkyRaw& Time = Status.Sky;
 	FString Info = FString::Printf(TEXT("{\n  \"frame\": %llu,\n  \"virtual_s\": %.3f,\n  \"cursor\": [%.4f, %.4f],\n")
-		TEXT("  \"camera\": { \"eye\": [%.1f, %.1f, %.1f], \"focus\": [%.1f, %.1f, %.1f], \"fov_deg\": %.2f },\n  \"entities\": ["),
+		TEXT("  \"camera\": { \"eye\": [%.1f, %.1f, %.1f], \"focus\": [%.1f, %.1f, %.1f], \"fov_deg\": %.2f },\n")
+		TEXT("  \"sky\": { \"hour\": %.4f, \"night\": %.4f, \"dusk_start\": %.4f, \"dusk_end\": %.4f, \"day\": %.4f, \"moon\": %.4f },\n")
+		TEXT("  \"entities\": ["),
 		Status.Frame, Status.VirtualSeconds, CompareCursor.X, CompareCursor.Y,
-		Cam.Eye[0], Cam.Eye[1], Cam.Eye[2], Cam.Focus[0], Cam.Focus[1], Cam.Focus[2], Cam.FovDeg);
+		Cam.Eye[0], Cam.Eye[1], Cam.Eye[2], Cam.Focus[0], Cam.Focus[1], Cam.Focus[2], Cam.FovDeg,
+		Time.Hour, Time.Night, Time.DuskStart, Time.DuskEnd, Time.Day, Time.Moon);
 	for (int32 i = 0; i < CompareEntities.Num(); ++i)
 	{
 		const FBW1EntityRaw& E = CompareEntities[i];
@@ -821,6 +825,19 @@ bool ABW1World::LoadReplay(const FString& Dir)
 	PrevCamera = Cam;
 	ApplyCamera(Cam, 1.f);
 	ApplyEntities(Entities);
+	// Older comparisons recorded no time of day: they keep the sky's own, which is noon.
+	const TSharedPtr<FJsonObject>* Time = nullptr;
+	if (Sky && Info->TryGetObjectField(TEXT("sky"), Time))
+	{
+		FBW1SkyRaw At = Sky->GetTime();
+		(*Time)->TryGetNumberField(TEXT("hour"), At.Hour);
+		(*Time)->TryGetNumberField(TEXT("night"), At.Night);
+		(*Time)->TryGetNumberField(TEXT("dusk_start"), At.DuskStart);
+		(*Time)->TryGetNumberField(TEXT("dusk_end"), At.DuskEnd);
+		(*Time)->TryGetNumberField(TEXT("day"), At.Day);
+		(*Time)->TryGetNumberField(TEXT("moon"), At.Moon);
+		Sky->SetTime(At, /*bAtOnce=*/true);
+	}
 	ReplayDir = Dir;
 	ReplayFramesLeft = 150;
 	return true;

@@ -74,6 +74,7 @@ draw the recorded camera and objects again without running the game. It writes
 - Camera: `LH3DCamera` at `0xEA1DB8` (position, focus, horizontal FOV). Unreal uses the same horizontal FOV.
 - Objects: the draw list that `GLandscape::PreDraw` fills each frame. Each one has a 3×4 matrix and a mesh pointer, and the pointer's index in the mesh pack is the `AllMeshes.g3d` index. Meshes the game loads from their own files (the temple, the intro family, creatures) are exported too, from index 1000. The bridge parses those from game memory once per pointer and matches them by shape, since the game fills in their bounding boxes on load.
 - Input: the cursor position is normalised to the game's 4:3 view. The vertical position is scaled so a point under the cursor in Unreal is the same point in the game, even with a wider window.
+- Time: the game's visual hour at `0xBF3380`, its day and night thresholds at `0xFA2694` and the moon's phase at `0xFA2724`. See [Time of day](#time-of-day).
 - Terrain: a 2017² heightmap of the island and the sea around it (eight samples per game cell), and two paint maps that say what the game's land textures stand for at each point. See [Terrain](#terrain).
 
 ## Terrain
@@ -110,6 +111,43 @@ renderer keeps where things are and replaces how they look.
 import. `-TerrainOnly` writes only the terrain material and what it scatters, and
 keeps the ground textures already imported: a minute, to try a change to the
 shader. `-Terrain=<dir>` reads the ground materials from elsewhere.
+
+## Time of day
+
+The game keeps a clock: `GGameInfo::GetVisualTime` is an hour from 0 to 24, and a
+whole day takes about seventeen minutes of play. `LH3DSky::SetDayNightTimes` holds
+the four hours, counted from midnight in either direction, at which its sky is
+fully night, starts and ends its dusk, and is fully day (0.79, 1.21, 1.63 and 2.05
+on Land 1). The bridge reads those, the hour and the moon's phase every frame.
+
+`ABW1Sky`, one actor in the imported map, turns them into light:
+
+- The sun is on the horizon during the game's dusk, well below it at the game's
+  night and at `NoonElevation` at noon. Its bearing turns by `BearingSwing`
+  degrees either side of `NoonBearing`, so it rises over one shore and sets over
+  the other, and the shadows swing round over the day.
+- Unreal's sky atmosphere, volumetric clouds and height fog take their colour from
+  the sun, which gives the blue of the day, the orange of a low sun and the
+  afterglow once it has set. The sky light is captured again as the sky changes.
+- The moon is a second directional light, up while the sun is down. The sky dome's
+  material (`M_Sky`) draws its disc with the game's phase, and the stars.
+- Exposure opens as the light goes, the way an eye does, so dusk and night stay
+  readable without being as bright as the day.
+
+The numbers are settings of `[/Script/BW1.BW1Sky]` in
+`unreal/BW1/Config/DefaultGame.ini`: `NoonElevation`, `NoonBearing`,
+`BearingSwing`, `SunLight`, `MoonLight`, `SkyLightScale`, `DuskFill`, `NightFill`,
+`GoldenExposure`, `DuskExposure`, `TwilightExposure`, `NightExposure`, `DayHaze`
+and `DuskHaze`. They replace `SunScale` and `SkyScale` of `BW1World`.
+
+`-BW1Hour=22.5` on the `-game` command line holds the sky at that hour whatever
+the game says, to look at a sunset. A comparison's `info.json` records the sky it
+was taken under, and a replay draws it again; one saved before this has no `sky`
+and is drawn at noon.
+
+A map imported before this has no sky actor: run `BW1Import -SkipMeshes` once. The
+bridge library and the Unreal module share the layout of what is sent each frame,
+so build both.
 
 ## Tools
 

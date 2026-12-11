@@ -26,6 +26,15 @@ const GAME: u32 = 0x00D0_195C;
 /// `GLandscape::Filename`.
 const LAND_FILENAME: u32 = 0x00D9_9580;
 
+/// `GGameInfo::GetVisualTime`: the hour the game's sky shows, 0 to 24. It trails the
+/// game's clock, so a script that sets the time turns the sky there smoothly.
+const VISUAL_TIME: u32 = 0x00BF_3380;
+/// What `LH3DSky::SetDayNightTimes` stored, as hours from midnight on either side of
+/// it: full day from, dusk until, dusk from, night until.
+const SKY_TIMES: u32 = 0x00FA_2694;
+/// The moon's phase in radians: full at 0, new at π.
+const MOON_PHASE: u32 = 0x00FA_2724;
+
 /// Vtable of `Field`: its `Draw` leaves an empty field out and sinks a young crop into
 /// the ground, putting the matrix back before we can read it.
 const FIELD_VTABLE: u32 = 0x008D_9B7C;
@@ -89,6 +98,47 @@ pub struct Camera {
     pub near: f32,
 }
 
+/// The game's time of day, as its sky uses it.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
+pub struct Sky {
+    /// Hour of the day, 0 to 24.
+    pub hour: f32,
+    /// Hours from midnight, before it or after: the night lasts until `night`, dusk
+    /// (or dawn) is from `dusk_start` until `dusk_end`, and it is full day from `day`.
+    pub night: f32,
+    pub dusk_start: f32,
+    pub dusk_end: f32,
+    pub day: f32,
+    /// How much of the moon is lit, 0 to 1.
+    pub moon: f32,
+}
+
+impl Default for Sky {
+    /// Noon, with the times the game starts from.
+    fn default() -> Self {
+        Self { hour: 12.0, night: 3.5, dusk_start: 7.5, dusk_end: 8.0, day: 8.5, moon: 1.0 }
+    }
+}
+
+impl Sky {
+    /// `LH3DSky::Time2SkyType`: 0 by day, 1 at dusk and dawn, 2 at night, and between
+    /// them on the way from one to the next.
+    pub fn darkness(&self) -> f32 {
+        let t = if self.hour > 12.0 { 24.0 - self.hour } else { self.hour };
+        if t < self.night {
+            2.0
+        } else if t < self.dusk_start {
+            2.0 - (t - self.night) / (self.dusk_start - self.night)
+        } else if t < self.dusk_end {
+            1.0
+        } else if t < self.day {
+            1.0 - (t - self.dusk_end) / (self.day - self.dusk_end)
+        } else {
+            0.0
+        }
+    }
+}
+
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct Entity {
     /// Guest address of the `Object` (stable while it lives).
@@ -113,6 +163,7 @@ pub struct Snapshot {
     pub frame: u64,
     pub land: String,
     pub camera: Camera,
+    pub sky: Sky,
     pub entities: Vec<Entity>,
 }
 
@@ -135,6 +186,27 @@ impl Reader {
         let f = |i: usize| f32::from_le_bytes(b[i * 4..i * 4 + 4].try_into().unwrap());
         let near = f32::from_le_bytes(dd.read(CAMERA_NEAR, 4)?[..4].try_into().unwrap());
         Ok(Camera { eye: [f(0), f(1), f(2)], focus: [f(3), f(4), f(5)], fov: f(6), near })
+    }
+
+    pub fn sky(dd: &mut Drydock) -> Result<Sky> {
+        let f = |b: &[u8], i: usize| f32::from_le_bytes(b[i * 4..i * 4 + 4].try_into().unwrap());
+        let hour = f(&dd.read(VISUAL_TIME, 4)?, 0);
+        let times = dd.read(SKY_TIMES, 16)?;
+        let phase = f(&dd.read(MOON_PHASE, 4)?, 0);
+        let (day, dusk_end, dusk_start, night) = (f(&times, 0), f(&times, 1), f(&times, 2), f(&times, 3));
+        // Before the game has set its times they are all zero.
+        let set = 0.0 <= night && night < dusk_start && dusk_start <= dusk_end && dusk_end < day && day <= 12.0;
+        let sky = Sky { hour: hour.rem_euclid(24.0), night, dusk_start, dusk_end, day, moon: Self::moon_lit(phase) };
+        Ok(if set && hour.is_finite() { sky } else { Sky { moon: sky.moon, ..Sky::default() } })
+    }
+
+    /// `GScript::GetMoonPercentage`.
+    fn moon_lit(phase: f32) -> f32 {
+        use std::f32::consts::PI;
+        if !phase.is_finite() {
+            return 1.0;
+        }
+        (if phase < PI { 1.0 - phase / PI } else { (phase - PI) / PI }).clamp(0.0, 1.0)
     }
 
     pub fn in_game(dd: &mut Drydock) -> Result<bool> {
@@ -386,5 +458,30 @@ impl Gather {
 
     fn u32(&self, addr: u32) -> Option<u32> {
         self.bytes(addr, 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn darkness_follows_the_games_sky() {
+        let at = |hour| Sky { hour, ..Sky::default() }.darkness();
+        assert_eq!(at(12.0), 0.0);
+        assert_eq!(at(0.0), 2.0);
+        assert_eq!(at(23.0), 2.0);
+        assert_eq!(at(7.75), 1.0);
+        assert_eq!(at(16.25), 1.0);
+        assert_eq!(at(5.5), 1.5);
+        assert_eq!(at(8.25), 0.5);
+        assert_eq!(at(15.75), 0.5);
+    }
+
+    #[test]
+    fn moon_is_full_at_zero_and_new_at_pi() {
+        assert_eq!(Reader::moon_lit(0.0), 1.0);
+        assert_eq!(Reader::moon_lit(std::f32::consts::PI), 0.0);
+        assert!((Reader::moon_lit(1.5 * std::f32::consts::PI) - 0.5).abs() < 1e-6);
     }
 }
