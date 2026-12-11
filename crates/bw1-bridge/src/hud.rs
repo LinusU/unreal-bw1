@@ -87,6 +87,11 @@ pub struct Prompt {
 /// player at 0x2C }`.
 const RINGS: u32 = 0x00EB_9A14;
 const RING_SIZE: usize = 0x30;
+/// Whether each player's ring is shown at all: the game leaves the ring of a player
+/// whose entry is 0 invisible, as it does in the intro. Indexed by player.
+const RING_SHOWN: u32 = 0x00EB_9A1C;
+const RING_PLAYER: usize = 0x2C;
+const RING_PLAYERS: u32 = 4;
 /// How high the camera is: the rings show from 100 up, fully from 200.
 const CAMERA_HEIGHT: u32 = 0x00EA_1DBC;
 pub const MAX_RINGS: usize = 4;
@@ -176,7 +181,9 @@ fn read_rings(dd: &mut Drydock, hud: &mut Hud) -> Result<()> {
         let b = dd.read(node, RING_SIZE)?;
         let f = |at: usize| f32::from_le_bytes(b[at..at + 4].try_into().unwrap());
         let (centre, radius) = ([f(4), f(8), f(0xC)], f(0x10));
-        if centre.iter().all(|v| v.is_finite()) && radius > 0.0 && radius < 1e5 {
+        let player = u32::from_le_bytes(b[RING_PLAYER..RING_PLAYER + 4].try_into().unwrap());
+        let shown = player < RING_PLAYERS && dd.read_u32(RING_SHOWN + 4 * player)? != 0;
+        if shown && centre.iter().all(|v| v.is_finite()) && radius > 0.0 && radius < 1e5 {
             hud.rings.push(Ring { centre, radius, color: RING_RGB | (alpha.min(255.0) as u32) << 24 });
         }
         node = u32::from_le_bytes(b[0..4].try_into().unwrap());
