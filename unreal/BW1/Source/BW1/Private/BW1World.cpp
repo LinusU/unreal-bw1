@@ -116,6 +116,29 @@ void ABW1World::BeginPlay()
 		UE_LOG(LogBW1, Error, TEXT("%s"), *Error);
 		return;
 	}
+	FString Restore;
+	if (FParse::Value(FCommandLine::Get(), TEXT("BW1Restore="), Restore))
+	{
+		// A comparison folder (or just its name), or a checkpoint file itself.
+		const FString Named = ResolveProjectPath(CompareDirectory) / Restore;
+		Restore = IFileManager::Get().DirectoryExists(*Named) ? Named : ResolveProjectPath(Restore);
+		if (IFileManager::Get().DirectoryExists(*Restore))
+		{
+			Restore /= TEXT("checkpoint.ddck");
+		}
+		TSharedPtr<FJsonObject> Config;
+		if (!FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(ConfigJson), Config) || !Config)
+		{
+			Error = FString::Printf(TEXT("Bridge config %s is not JSON"), *ConfigPath);
+			UE_LOG(LogBW1, Error, TEXT("%s"), *Error);
+			return;
+		}
+		Restore = FPaths::ConvertRelativePathToFull(Restore);
+		Config->SetStringField(TEXT("restore"), Restore);
+		ConfigJson.Reset();
+		FJsonSerializer::Serialize(Config.ToSharedRef(), TJsonWriterFactory<>::Create(&ConfigJson));
+		UE_LOG(LogBW1, Display, TEXT("Starting the game from %s"), *Restore);
+	}
 	Bridge = FBW1Bridge::Start(ResolveProjectPath(BridgeLibrary), ConfigJson, Error);
 	if (!Bridge)
 	{

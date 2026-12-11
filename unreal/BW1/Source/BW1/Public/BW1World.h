@@ -181,6 +181,8 @@ private:
 	/**
 	 * `-BW1Replay=<comparison dir>`: draw what its info.json recorded, without the
 	 * game, save replay.png there, then quit. For checking renderer changes.
+	 * `-BW1Restore=<comparison dir>` instead runs the game on from that moment, from
+	 * the checkpoint.ddck saved with it.
 	 */
 	bool LoadReplay(const FString& Dir);
 	void TickReplay();

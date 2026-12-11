@@ -70,6 +70,9 @@ draw the recorded camera and objects again without running the game. It waits fo
 the shaders and textures in view, lets the lighting settle, writes `replay.png`
 to the folder, then quits.
 
+Add `-BW1Restore=<that folder>` (or just its name, like `20261211-160758`) instead
+to run the game on from that moment, from its `checkpoint.ddck`.
+
 ## How it maps
 
 - B&W units are metres, Y up. Unreal (X, Y, Z) = game (z, x, y) × 100. That is a rotation, so nothing is mirrored.
