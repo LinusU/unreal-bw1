@@ -29,6 +29,8 @@ extern "C"
 		float Origin[3];
 		/** How much of its height is drawn, from the bottom of its mesh up (1: all). */
 		float Cut;
+		/** The colour it is drawn in instead of its mesh's (sRGB), if alpha is not 0. */
+		float Colour[4];
 	};
 
 	/** A vertex of the player's hand, posed, in world space. */

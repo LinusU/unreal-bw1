@@ -46,6 +46,8 @@ pub struct Bw1Entity {
     pub origin: [f32; 3],
     /// How much of its height is drawn, from the bottom of its mesh up (1: all).
     pub cut: f32,
+    /// The colour it is drawn in instead of its mesh's (sRGB), if alpha is not 0.
+    pub colour: [f32; 4],
 }
 
 /// A patch of mist on the ground.
@@ -321,6 +323,10 @@ pub unsafe extern "C" fn bw1_poll(h: *mut Handle, out: *mut Bw1Status) -> i32 {
             axis_z: ue(c1, 1.0),
             origin: ue([m[9], m[10], m[11]], 100.0),
             cut: e.cut,
+            colour: e.colour.map_or([0.0; 4], |c| {
+                let [_, r, g, b] = c.to_be_bytes().map(|v| v as f32 / 255.0);
+                [r, g, b, 1.0]
+            }),
         });
     }
     out.entity_count = h.entities.len() as u32;

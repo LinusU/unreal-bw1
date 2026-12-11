@@ -82,7 +82,7 @@ impl Session {
         let state = dd.call("state", json!({}))?;
         let mut reader = Reader::default();
         if let Some(path) = &cfg.meshes {
-            (reader.signatures, reader.scaffolds) = load_signatures(path).with_context(|| format!("reading {}", path.display()))?;
+            (reader.signatures, reader.scaffolds, reader.eye_meshes) = load_signatures(path).with_context(|| format!("reading {}", path.display()))?;
         }
         Ok(Self {
             dd,
@@ -199,9 +199,9 @@ pub struct Frame {
     pub rgba: Vec<u8>,
 }
 
-/// Signature → index for the meshes outside the pack (first one wins), and each
-/// building's scaffolding.
-type Signatures = (std::collections::HashMap<String, i32>, std::collections::HashMap<i32, i32>);
+/// Signature → index for the meshes outside the pack (first one wins), each
+/// building's scaffolding, and the meshes of the intro family's eyes.
+type Signatures = (std::collections::HashMap<String, i32>, std::collections::HashMap<i32, i32>, std::collections::HashSet<i32>);
 fn load_signatures(path: &std::path::Path) -> Result<Signatures> {
     #[derive(serde::Deserialize)]
     struct Entry {
@@ -210,11 +210,17 @@ fn load_signatures(path: &std::path::Path) -> Result<Signatures> {
         signature: String,
         #[serde(default)]
         scaffold: Option<i32>,
+        #[serde(default)]
+        name: String,
     }
     let entries: Vec<Entry> = serde_json::from_slice(&std::fs::read(path)?)?;
     let mut map = std::collections::HashMap::new();
     let mut scaffolds = std::collections::HashMap::new();
+    let mut eyes = std::collections::HashSet::new();
     for e in entries {
+        if e.name.starts_with("Misc_Eyes_") {
+            eyes.insert(e.index);
+        }
         if let Some(s) = e.scaffold {
             scaffolds.insert(e.index, s);
         }
@@ -222,5 +228,5 @@ fn load_signatures(path: &std::path::Path) -> Result<Signatures> {
             map.entry(e.signature).or_insert(e.index);
         }
     }
-    Ok((map, scaffolds))
+    Ok((map, scaffolds, eyes))
 }

@@ -644,7 +644,7 @@ void ABW1World::ApplyEntities(TConstArrayView<FBW1EntityRaw> Entities)
 	ApplyEffects(Entities);
 	TMap<int32, TArray<FTransform>> ByMesh;
 	TSet<uint32> Forested;
-	TSet<uint32> Cut;
+	TSet<uint32> Apart;
 	for (const FBW1EntityRaw& E : Entities)
 	{
 		const FMatrix M(
@@ -672,10 +672,10 @@ void ABW1World::ApplyEntities(TConstArrayView<FBW1EntityRaw> Entities)
 		{
 			continue; // drawn posed (ApplyPosed)
 		}
-		if (E.Cut < 1.f && Meshes.IsValidIndex(E.Mesh) && Meshes[E.Mesh])
+		if ((E.Cut < 1.f || E.Colour[3] > 0.f) && Meshes.IsValidIndex(E.Mesh) && Meshes[E.Mesh])
 		{
-			Cut.Add(E.Id);
-			ApplyCut(E.Id, E.Mesh, Transform, E.Cut);
+			Apart.Add(E.Id);
+			ApplyApart(E.Id, E.Mesh, Transform, E.Cut, FLinearColor(E.Colour[0], E.Colour[1], E.Colour[2], E.Colour[3]));
 			continue;
 		}
 		ByMesh.FindOrAdd(E.Mesh >= 0 && (E.Flags & 1) ? E.Mesh | MorphKey : E.Mesh).Add(Transform);
@@ -687,9 +687,9 @@ void ABW1World::ApplyEntities(TConstArrayView<FBW1EntityRaw> Entities)
 			It.RemoveCurrent();
 		}
 	}
-	for (auto It = CutComponents.CreateIterator(); It; ++It)
+	for (auto It = ApartComponents.CreateIterator(); It; ++It)
 	{
-		if (!Cut.Contains(It.Key()))
+		if (!Apart.Contains(It.Key()))
 		{
 			if (It.Value())
 			{
@@ -724,9 +724,9 @@ void ABW1World::ApplyEntities(TConstArrayView<FBW1EntityRaw> Entities)
 	}
 }
 
-void ABW1World::ApplyCut(uint32 Id, int32 Mesh, const FTransform& Transform, float Cut)
+void ABW1World::ApplyApart(uint32 Id, int32 Mesh, const FTransform& Transform, float Cut, const FLinearColor& Colour)
 {
-	TObjectPtr<UStaticMeshComponent>& C = CutComponents.FindOrAdd(Id);
+	TObjectPtr<UStaticMeshComponent>& C = ApartComponents.FindOrAdd(Id);
 	UStaticMesh* Source = Meshes[Mesh];
 	if (!C || C->GetStaticMesh() != Source)
 	{
@@ -772,7 +772,11 @@ void ABW1World::ApplyCut(uint32 Id, int32 Mesh, const FTransform& Transform, flo
 	{
 		if (UMaterialInstanceDynamic* Instance = Cast<UMaterialInstanceDynamic>(C->GetMaterial(i)))
 		{
-			Instance->SetScalarParameterValue(TEXT("CutTop"), float(Top));
+			Instance->SetScalarParameterValue(TEXT("CutTop"), Cut < 1.f ? float(Top) : 1e7f);
+			if (Colour.A > 0.f)
+			{
+				Instance->SetVectorParameterValue(TEXT("Tint"), FLinearColor::FromSRGBColor(Colour.ToFColor(false)));
+			}
 		}
 	}
 }
@@ -1174,9 +1178,9 @@ void ABW1World::SaveCompare(int32 Width, int32 Height, const TArray<FColor>& Ren
 	{
 		const FBW1EntityRaw& E = CompareEntities[i];
 		const UStaticMesh* Mesh = Meshes.IsValidIndex(E.Mesh) ? Meshes[E.Mesh].Get() : nullptr;
-		Info += FString::Printf(TEXT("%s\n    { \"mesh\": %d, \"asset\": \"%s\", \"type\": %u, \"id\": %u, \"flags\": %u, \"sink\": %.3f, \"cut\": %.3f, \"origin\": [%.1f, %.1f, %.1f], ")
+		Info += FString::Printf(TEXT("%s\n    { \"mesh\": %d, \"asset\": \"%s\", \"type\": %u, \"id\": %u, \"flags\": %u, \"sink\": %.3f, \"cut\": %.3f, \"colour\": [%.3f, %.3f, %.3f, %.3f], \"origin\": [%.1f, %.1f, %.1f], ")
 			TEXT("\"axes\": [%.5f, %.5f, %.5f, %.5f, %.5f, %.5f, %.5f, %.5f, %.5f] }"),
-			i ? TEXT(",") : TEXT(""), E.Mesh, Mesh ? *Mesh->GetName() : TEXT(""), E.ObjectType, E.Id, E.Flags, E.Sink, E.Cut,
+			i ? TEXT(",") : TEXT(""), E.Mesh, Mesh ? *Mesh->GetName() : TEXT(""), E.ObjectType, E.Id, E.Flags, E.Sink, E.Cut, E.Colour[0], E.Colour[1], E.Colour[2], E.Colour[3],
 			E.Origin[0], E.Origin[1], E.Origin[2], E.AxisX[0], E.AxisX[1], E.AxisX[2], E.AxisY[0], E.AxisY[1], E.AxisY[2],
 			E.AxisZ[0], E.AxisZ[1], E.AxisZ[2]);
 	}
@@ -1278,6 +1282,7 @@ bool ABW1World::LoadReplay(const FString& Dir)
 		J->TryGetNumberField(TEXT("sink"), E.Sink);
 		E.Cut = 1.f;
 		J->TryGetNumberField(TEXT("cut"), E.Cut);
+		Numbers(J, TEXT("colour"), E.Colour, 4);
 		Numbers(J, TEXT("origin"), E.Origin, 3);
 		// Older comparisons recorded no orientation.
 		float Axes[9] = { 1, 0, 0, 0, 1, 0, 0, 0, 1 };

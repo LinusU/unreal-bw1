@@ -39,6 +39,11 @@ const SPECIAL_NODE_OWNER: usize = 0x18;
 const GAME_WHALES: u32 = 0x0020_5CD4;
 /// The god's hand of the intro, while it is shown (an animated 3D object).
 const INTRO_HAND: u32 = 0x00D1_9C98;
+/// Every 3D object, linked through `G3D_NEXT`.
+const ALL_3D: u32 = 0x00EA_1AE4;
+const G3D_NEXT: u32 = 0x70;
+/// More than there are 3D objects on a land.
+const ALL_3D_MAX: usize = 20_000;
 /// The advisors' host: `{ _, good, evil, good shown, evil shown }`, each advisor's
 /// skinned 3D object at `0x1C`.
 const ADVISORS: u32 = 0x00EC_80F0;
@@ -131,6 +136,8 @@ const INFO_NAME: usize = 0x18;
 const G3D_FLAGS2: usize = 0x08;
 const G3D_MATRIX: usize = 0x14;
 const G3D_MESH: usize = 0x7C;
+/// The colour some objects are drawn in, the family's eyes for one.
+const G3D_COLOUR: usize = 0x4C;
 const G3D_SIZE: usize = 0x88;
 /// Vtables of the `LH3DObject` classes whose `IsMorphWithLand` is true: the game
 /// moves their vertices up and down to follow the ground (forests, town centres…).
@@ -227,6 +234,8 @@ pub struct Entity {
     /// How much of its height is drawn, from the ground up: a building being built
     /// and its scaffolding are cut off at the top. 1 for everything else.
     pub cut: f32,
+    /// The colour (ARGB) it is drawn in instead of its mesh's, if any.
+    pub colour: Option<u32>,
 }
 
 /// A patch of mist lying on the land, as a level script's `CREATE_MIST` puts down.
@@ -272,6 +281,11 @@ pub struct Reader {
     pub signatures: HashMap<String, i32>,
     /// A building's mesh → its scaffolding's, shown while it is built.
     pub scaffolds: HashMap<i32, i32>,
+    /// The meshes of the intro family's eyes.
+    pub eye_meshes: std::collections::HashSet<i32>,
+    /// The 3D objects of their eyes, found for this family (its 3D objects).
+    eyes: Vec<u32>,
+    eyes_for: Vec<u32>,
     info_cache: HashMap<u32, (u32, String)>,
     pub names: HashMap<u32, String>,
     /// The hand's mesh in its bones' spaces.
@@ -430,6 +444,11 @@ impl Reader {
             }
             node = n[0];
         }
+        // The family's eyes are 3D objects of their own too, kept on their heads.
+        if forced != self.eyes_for {
+            self.eyes = if forced.is_empty() { Vec::new() } else { self.find_eyes(dd)? };
+            self.eyes_for = forced.clone();
+        }
         // The god's hand in the intro is a 3D object of its own, with no game object.
         let intro_hand = dd.read_u32(INTRO_HAND)?;
         if objects.is_empty() && intro_hand == 0 {
@@ -453,6 +472,10 @@ impl Reader {
         if intro_hand != 0 {
             pieces.push((intro_hand, intro_hand));
             g3d_ptrs.push(intro_hand);
+        }
+        for &eye in &self.eyes {
+            pieces.push((eye, eye));
+            g3d_ptrs.push(eye);
         }
         let g3d_mem = Gather::read(dd, g3d_ptrs.iter().filter(|p| **p != 0).map(|&p| (p, G3D_SIZE)))?;
 
@@ -523,6 +546,8 @@ impl Reader {
                     is_posed = true;
                 }
             }
+            // The eyes are coloured to suit the face they are on.
+            let colour = if self.eyes.contains(&g) { g3d_mem.u32(g + G3D_COLOUR as u32) } else { None };
             // A building being built rises to its height built, in its scaffolding
             // (`MultiMapFixed::DrawBuilding`).
             let mut cut = 1.0;
@@ -532,10 +557,10 @@ impl Reader {
                     cut = built;
                     let shown = (1.0 - built) / (1.0 - SCAFFOLD_FROM);
                     // Its own id: objects are 4-aligned, so this is no other's.
-                    out.push(Entity { id: o | 1, serial: 0, mesh: scaffold, mesh_ptr: 0, matrix, object_type, morph: false, sink, posed: false, cut: shown.min(1.0) });
+                    out.push(Entity { id: o | 1, serial: 0, mesh: scaffold, mesh_ptr: 0, matrix, object_type, morph: false, sink, posed: false, cut: shown.min(1.0), colour: None });
                 }
             }
-            out.push(Entity { id: o, serial: obj_mem.u32(o + OBJ_SERIAL as u32).unwrap_or(0), mesh, mesh_ptr, matrix, object_type, morph, sink, posed: is_posed, cut });
+            out.push(Entity { id: o, serial: obj_mem.u32(o + OBJ_SERIAL as u32).unwrap_or(0), mesh, mesh_ptr, matrix, object_type, morph, sink, posed: is_posed, cut, colour });
         }
         self.advisors(dd, &mut posed)?;
         Ok((out, posed))
@@ -649,6 +674,30 @@ impl Reader {
     /// Forget per-level caches (call when the land changes).
     /// Parse a mesh that is not in the pack from game memory and look it up by its
     /// signature. The result is cached per pointer.
+    /// The 3D objects showing any of [`Self::eye_meshes`], from the list of all.
+    fn find_eyes(&mut self, dd: &mut Drydock) -> Result<Vec<u32>> {
+        let mut found = Vec::new();
+        if self.eye_meshes.is_empty() {
+            return Ok(found);
+        }
+        let mut g = dd.read_u32(ALL_3D)?;
+        for _ in 0..ALL_3D_MAX {
+            if g == 0 {
+                break;
+            }
+            let mesh_ptr = dd.read_u32(g + G3D_MESH as u32)?;
+            let mesh = match self.mesh_index.get(&mesh_ptr) {
+                Some(&m) => m,
+                None => self.identify(dd, mesh_ptr),
+            };
+            if self.eye_meshes.contains(&mesh) {
+                found.push(g);
+            }
+            g = dd.read_u32(g + G3D_NEXT)?;
+        }
+        Ok(found)
+    }
+
     fn identify(&mut self, dd: &mut Drydock, ptr: u32) -> i32 {
         let mut found = -1;
         if ptr != 0 && !self.signatures.is_empty() {
