@@ -30,11 +30,16 @@ const LANDSCAPE_SCALE_Z: f32 = 100.0;
 const SEA_ALTITUDE: u8 = 2;
 /// How far below the original (flat) sea floor the shelf drops, in metres.
 const MAX_SEA_DEPTH: f32 = 60.0;
-/// The water surface, in metres: halfway up to the altitude-3 beach ring that circles
-/// every island, so the altitude 0–2 shallows are under water and the beach is not.
-/// Halfway, the waterline runs smoothly between the cells instead of hugging each
-/// beach vertex.
-const SEA_LEVEL_M: f32 = (SEA_ALTITUDE as f32 + 0.5) * lnd::HEIGHT_UNIT;
+/// The game draws every altitude up to this at height 0 (`LH3DIsland::GetAltitude`,
+/// near the sea), so the beach ring round each island is at sea level, and so are
+/// the people standing on it.
+const FLAT_ALTITUDE: u8 = 3;
+/// The water surface, in metres: just under the beach, as the game has it.
+const SEA_LEVEL_M: f32 = -0.25;
+/// Where the shallows (altitude 0 to 2) lie under it, from deepest to shallowest.
+const SHALLOWS_M: [f32; 3] = [-0.9, -0.7, -0.5];
+/// How deep the sea floor is where the shore field is fully sea, near the beach.
+const SHORE_SLOPE_M: f32 = 0.8;
 /// How much the ground near the waterline is roughened, in metres up or down, and
 /// how far above or below the sea that fades out.
 const SHORE_ROUGHNESS_M: f32 = 0.12;
@@ -157,10 +162,16 @@ pub fn export(lnd_path: &Path, out: &Path) -> Result<LandManifest> {
     // open water so the horizon is not a 1 m deep paddling pool.
     let mut base = vec![0f32; n * n];
     let mut is_land = vec![false; n * n];
+    let mut split = vec![false; n * n];
     for x in 0..n {
         for z in 0..n {
             let c = land.cell(x, z);
-            base[x * n + z] = c.altitude as f32 * lnd::HEIGHT_UNIT;
+            split[x * n + z] = c.split();
+            base[x * n + z] = match c.altitude {
+                a if a <= SEA_ALTITUDE => SHALLOWS_M[a as usize],
+                a if a <= FLAT_ALTITUDE => 0.0,
+                a => a as f32 * lnd::HEIGHT_UNIT,
+            };
             is_land[x * n + z] = c.altitude > SEA_ALTITUDE;
         }
     }
@@ -178,18 +189,43 @@ pub fn export(lnd_path: &Path, out: &Path) -> Result<LandManifest> {
             base[i] -= depth[i];
         }
     }
-    // The coast follows the 10 m cells in steps; round it off where the ground is
-    // near the sea, and leave higher ground as it is.
-    // Cliffs count as no higher than that, or they would lift the beach at their foot.
-    let cap = SEA_LEVEL_M + 3.0 * lnd::HEIGHT_UNIT;
-    let capped: Vec<f32> = base.iter().map(|&h| h.min(cap)).collect();
-    let mut soft = box_blur(&capped, n, 1);
-    soft = box_blur(&soft, n, 1);
+    // Smooth the sea floor up to the beach. The beach stays where the game has it:
+    // the waterline then runs across the triangles as the game's does.
+    let capped: Vec<f32> = base.iter().map(|&h| h.min(0.0)).collect();
+    let mut soft = box_blur(&capped, n, 2);
+    soft = box_blur(&soft, n, 2);
     for i in 0..n * n {
-        let low = 1.0 - smoothstep(SEA_LEVEL_M + lnd::HEIGHT_UNIT, cap, base[i]);
-        base[i] += (soft[i] - base[i]) * low;
+        if base[i] < 0.0 {
+            base[i] = soft[i].min(-0.02);
+        }
     }
-    let sample = |xf: f32, zf: f32| catmull_rom_2d(&base, n, xf, zf);
+    // +1 on land, -1 in the sea, smoothed: the coast's shape without the cells.
+    let mut shore: Vec<f32> = base.iter().map(|&h| if h >= 0.0 { 1.0 } else { -1.0 }).collect();
+    for _ in 0..2 {
+        shore = box_blur(&shore, n, 1);
+    }
+    // Low ground the way the game has it, flat on its two triangles: people stand
+    // on its beaches at exactly the height it gives. Higher ground is smoothed, and
+    // so is the waterline.
+    let low_ground = FLAT_ALTITUDE as f32 * lnd::HEIGHT_UNIT + lnd::HEIGHT_UNIT + 0.01;
+    let sample = |xf: f32, zf: f32| {
+        let (x0, z0) = ((xf.floor() as usize).min(n - 2), (zf.floor() as usize).min(n - 2));
+        let corners = [base[x0 * n + z0], base[(x0 + 1) * n + z0], base[x0 * n + z0 + 1], base[(x0 + 1) * n + z0 + 1]];
+        if corners.iter().all(|&h| h <= 0.0) {
+            // Beach and sea: the waterline is where the smoothed shore field crosses
+            // zero, so it runs round the coast instead of along the cells.
+            let s = catmull_rom_2d(&shore, n, xf, zf);
+            if s > -0.95 {
+                (s * SHORE_SLOPE_M).min(0.0)
+            } else {
+                catmull_rom_2d(&base, n, xf, zf).min(-0.95 * SHORE_SLOPE_M)
+            }
+        } else if corners.iter().all(|&h| h <= low_ground) {
+            triangles(corners, split[x0 * n + z0], xf - x0 as f32, zf - z0 as f32)
+        } else {
+            catmull_rom_2d(&base, n, xf, zf)
+        }
+    };
 
     // The landscape covers the island and some sea around it at twice the detail
     // when that fits, and the whole map when it does not.
@@ -414,6 +450,19 @@ fn catmull_rom_2d(grid: &[f32], n: usize, xf: f32, zf: f32) -> f32 {
     let lo = corners.iter().copied().fold(f32::INFINITY, f32::min);
     let hi = corners.iter().copied().fold(f32::NEG_INFINITY, f32::max);
     cr(rows[0], rows[1], rows[2], rows[3], tx).clamp(lo, hi)
+}
+
+/// `LH3DIsland::GetAltitude`: a cell's height on its two triangles. `h` is the
+/// corners (x, z), (x+1, z), (x, z+1), (x+1, z+1); a split cell is cut along the
+/// other diagonal.
+fn triangles(h: [f32; 4], split: bool, fx: f32, fz: f32) -> f32 {
+    let [h00, h10, h01, h11] = h;
+    match (split, fx + fz <= 1.0, fx >= fz) {
+        (true, true, _) => h00 + (h10 - h00) * fx + (h01 - h00) * fz,
+        (true, false, _) => h11 + (h01 - h11) * (1.0 - fx) + (h10 - h11) * (1.0 - fz),
+        (false, _, true) => h00 + (h10 - h00) * fx + (h11 - h10) * fz,
+        (false, _, false) => h00 + (h01 - h00) * fz + (h11 - h01) * fx,
+    }
 }
 
 fn cr(p0: f32, p1: f32, p2: f32, p3: f32, t: f32) -> f32 {
