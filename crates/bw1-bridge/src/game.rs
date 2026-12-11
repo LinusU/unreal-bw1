@@ -28,6 +28,19 @@ const LAND_FILENAME: u32 = 0x00D9_9580;
 
 /// `GGameInfo::GetVisualTime`: the hour the game's sky shows, 0 to 24. It trails the
 /// game's clock, so a script that sets the time turns the sky there smoothly.
+/// Objects the landscape draws itself, such as the intro's family: `{ _, 3D object,
+/// next, .., owner Object at 0x18 }`.
+const SPECIAL_NODES: u32 = 0x00EB_9A08;
+const SPECIAL_NODE_SIZE: usize = 0x1C;
+const SPECIAL_NODE_3D: usize = 0x04;
+const SPECIAL_NODE_NEXT: usize = 0x08;
+const SPECIAL_NODE_OWNER: usize = 0x18;
+/// `GGame`'s list of `Whale`s (the sharks): `{ next, Object* }`.
+const GAME_WHALES: u32 = 0x0020_5CD4;
+/// The god's hand of the intro, while it is shown (an animated 3D object).
+const INTRO_HAND: u32 = 0x00D1_9C98;
+/// More than any of these lists hold.
+const LIST_MAX: usize = 64;
 const VISUAL_TIME: u32 = 0x00BF_3380;
 /// What `LH3DSky::SetDayNightTimes` stored, as hours from midnight on either side of
 /// it: full day from, dusk until, dusk from, night until.
@@ -343,7 +356,38 @@ impl Reader {
                 objects.push(held);
             }
         }
-        if objects.is_empty() {
+        // Others the game draws its own way, so they are not in the list either:
+        // the intro's family (marked not to draw, which their own list overrides) and
+        // the sharks.
+        let mut forced = Vec::new();
+        let mut node = dd.read_u32(SPECIAL_NODES)?;
+        for _ in 0..LIST_MAX {
+            if node == 0 {
+                break;
+            }
+            let n = words(&dd.read(node, SPECIAL_NODE_SIZE)?);
+            let (g3d, owner) = (n[SPECIAL_NODE_3D / 4], n[SPECIAL_NODE_OWNER / 4]);
+            if owner != 0 && !objects.contains(&owner) {
+                objects.push(owner);
+            }
+            forced.push(g3d);
+            node = n[SPECIAL_NODE_NEXT / 4];
+        }
+        let game = dd.read_u32(GAME)?;
+        let mut node = if game == 0 { 0 } else { dd.read_u32(game + GAME_WHALES)? };
+        for _ in 0..LIST_MAX {
+            if node == 0 {
+                break;
+            }
+            let n = words(&dd.read(node, 8)?);
+            if n[1] != 0 && !objects.contains(&n[1]) {
+                objects.push(n[1]);
+            }
+            node = n[0];
+        }
+        // The god's hand in the intro is a 3D object of its own, with no game object.
+        let intro_hand = dd.read_u32(INTRO_HAND)?;
+        if objects.is_empty() && intro_hand == 0 {
             return Ok((Vec::new(), Vec::new()));
         }
 
@@ -360,6 +404,10 @@ impl Reader {
                 pieces.push((o, base));
                 g3d_ptrs.push(base);
             }
+        }
+        if intro_hand != 0 {
+            pieces.push((intro_hand, intro_hand));
+            g3d_ptrs.push(intro_hand);
         }
         let g3d_mem = Gather::read(dd, g3d_ptrs.iter().filter(|p| **p != 0).map(|&p| (p, G3D_SIZE)))?;
 
@@ -396,7 +444,7 @@ impl Reader {
                 None => 0.0,
             };
             let Some(flags2) = g3d_mem.u32(g + G3D_FLAGS2 as u32) else { continue };
-            if (flags2 >> 4) & 1 != 0 {
+            if (flags2 >> 4) & 1 != 0 && !forced.contains(&g) {
                 continue; // DontDraw
             }
             let Some(mb) = g3d_mem.bytes(g + G3D_MATRIX as u32, 48) else { continue };
