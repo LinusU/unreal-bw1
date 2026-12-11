@@ -335,6 +335,12 @@ impl Reader {
             let active = words(&dd.read(DRAW_OBJECT_ACTIVE, count * 4)?);
             objects.extend(ptrs.iter().zip(&active).filter(|(p, a)| **p != 0 && **a != 0).map(|(p, _)| *p));
         }
+        // What the hand holds is drawn off the map, so it is not in the list.
+        if let Some(held) = crate::hand::held(dd)? {
+            if !objects.contains(&held) {
+                objects.push(held);
+            }
+        }
         if objects.is_empty() {
             return Ok((Vec::new(), Vec::new()));
         }

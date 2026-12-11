@@ -35,6 +35,8 @@ const HAND_PLAYING: usize = 0x47BC;
 const HAND_HIDDEN: usize = 0x483C;
 const HAND_STATE: usize = 0x4878;
 const HAND_OFF: usize = 0x49A0;
+/// The `Object` held in the hand.
+const HAND_HELD: usize = 0x4904;
 /// A global flag under which `CHand::Draw` draws no hand.
 const NO_HAND: u32 = 0x00C4_CCEE;
 /// `LH3DComplexObject` members: the `LH3DObject`'s flags and mesh, then its bones.
@@ -62,6 +64,20 @@ fn find(dd: &mut Drydock) -> Result<Option<Vec<u8>>> {
     }
     let h = dd.read(hand, HAND_SIZE)?;
     Ok((u32::from_le_bytes(h[..4].try_into().unwrap()) == HAND_VTABLE).then_some(h))
+}
+
+/// The `Object` the local player's hand holds and the game draws in it, if any.
+///
+/// `CHand::DrawTheHeldObject` draws it in the hand states 3 to 8 (holding, picking
+/// up several, tugging) through `Object::DrawOutOfMap`, which puts its 3D object
+/// where it is held. It is not on the map, so not in the draw list.
+pub fn held(dd: &mut Drydock) -> Result<Option<u32>> {
+    let Some(h) = find(dd)? else { return Ok(None) };
+    let word = |at: usize| u32::from_le_bytes(h[at..at + 4].try_into().unwrap());
+    if !(3..=8).contains(&word(HAND_STATE)) || dd.read(NO_HAND, 1)?[0] != 0 {
+        return Ok(None);
+    }
+    Ok(Some(word(HAND_HELD)).filter(|&o| o != 0))
 }
 
 /// Where the local player's hand is drawn this frame, if it is.
