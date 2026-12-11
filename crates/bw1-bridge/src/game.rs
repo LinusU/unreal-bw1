@@ -35,6 +35,25 @@ const SKY_TIMES: u32 = 0x00FA_2694;
 /// The moon's phase in radians: full at 0, new at π.
 const MOON_PHASE: u32 = 0x00FA_2724;
 
+/// Offset in `GGame` of the list of `Mist` things: its first one, then how many.
+const GAME_MISTS: u32 = 0x0020_5C24;
+const MIST_MAX: usize = 256;
+/// `Mist` members: its `LH3DMist`, its colour (0xAARRGGBB) and the next in the list.
+const MIST_3D: u32 = 0x28;
+const MIST_COLOR: u32 = 0x30;
+const MIST_NEXT: u32 = 0x50;
+const MIST_SIZE: usize = 0x54;
+/// `LH3DMist` members after its `LH3DObject`: flags (bit 1: a height scale is set),
+/// how many times its dome is scaled, the height scale and the opacity (0 to 255).
+/// `Mist::SetFade` animates the scale and the opacity.
+const MIST_3D_FLAGS: u32 = 0x80;
+const MIST_3D_SCALE: u32 = 0x88;
+const MIST_3D_HEIGHT: u32 = 0x8C;
+const MIST_3D_ALPHA: u32 = 0x90;
+const MIST_3D_SIZE: usize = 0x94;
+/// The game's mist dome reaches this far in each direction before it is scaled.
+pub const MIST_RADIUS_M: f32 = 20.0;
+
 /// Vtable of `Field`: its `Draw` leaves an empty field out and sinks a young crop into
 /// the ground, putting the matrix back before we can read it.
 const FIELD_VTABLE: u32 = 0x008D_9B7C;
@@ -157,6 +176,21 @@ pub struct Entity {
     pub sink: f32,
 }
 
+/// A patch of mist lying on the land, as a level script's `CREATE_MIST` puts down.
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub struct Mist {
+    /// Guest address of the `Mist` (stable while it lives).
+    pub id: u32,
+    /// Its middle, on the ground (game space).
+    pub position: [f32; 3],
+    /// How far it reaches along the ground, in metres.
+    pub radius: f32,
+    /// How tall it is, as a multiple of what a patch that wide usually is.
+    pub height: f32,
+    /// Red, green, blue and opacity, 0 to 1.
+    pub color: [f32; 4],
+}
+
 #[derive(Clone, Debug, Default, serde::Serialize)]
 pub struct Snapshot {
     pub virtual_s: f64,
@@ -165,6 +199,7 @@ pub struct Snapshot {
     pub camera: Camera,
     pub sky: Sky,
     pub entities: Vec<Entity>,
+    pub mists: Vec<Mist>,
 }
 
 /// State that only needs reading once per loaded level.
@@ -198,6 +233,50 @@ impl Reader {
         let set = 0.0 <= night && night < dusk_start && dusk_start <= dusk_end && dusk_end < day && day <= 12.0;
         let sky = Sky { hour: hour.rem_euclid(24.0), night, dusk_start, dusk_end, day, moon: Self::moon_lit(phase) };
         Ok(if set && hour.is_finite() { sky } else { Sky { moon: sky.moon, ..Sky::default() } })
+    }
+
+    /// Every mist on the land. Unlike the draw list this is not only what is in view.
+    pub fn mists(dd: &mut Drydock) -> Result<Vec<Mist>> {
+        let game = dd.read_u32(GAME)?;
+        if game == 0 {
+            return Ok(Vec::new());
+        }
+        let mut things = Vec::new();
+        let mut next = dd.read_u32(game + GAME_MISTS)?;
+        while next != 0 && things.len() < MIST_MAX {
+            let b = dd.read(next, MIST_SIZE)?;
+            let word = |at: u32| u32::from_le_bytes(b[at as usize..at as usize + 4].try_into().unwrap());
+            if b[THING_GONE as usize] & 1 == 0 && word(MIST_3D) != 0 {
+                things.push((next, word(MIST_3D), word(MIST_COLOR)));
+            }
+            next = word(MIST_NEXT);
+        }
+        let mem = Gather::read(dd, things.iter().map(|&(_, g, _)| (g, MIST_3D_SIZE)))?;
+        let mut out = Vec::with_capacity(things.len());
+        for (id, g, color) in things {
+            let float = |at: u32| mem.u32(g + at).map(f32::from_bits);
+            let (Some(flags), Some(scale), Some(height), Some(alpha), Some(at)) = (
+                mem.u32(g + MIST_3D_FLAGS),
+                float(MIST_3D_SCALE),
+                float(MIST_3D_HEIGHT),
+                mem.u32(g + MIST_3D_ALPHA),
+                mem.bytes(g + G3D_MATRIX as u32 + 36, 12),
+            ) else {
+                continue;
+            };
+            let position: [f32; 3] = std::array::from_fn(|i| f32::from_le_bytes(at[i * 4..i * 4 + 4].try_into().unwrap()));
+            if !(scale.is_finite() && scale > 0.0) || position.iter().any(|p| !p.is_finite()) {
+                continue;
+            }
+            out.push(Mist {
+                id,
+                position,
+                radius: MIST_RADIUS_M * scale,
+                height: if flags & 2 != 0 && height.is_finite() { height } else { 1.0 },
+                color: mist_color(color, alpha),
+            });
+        }
+        Ok(out)
     }
 
     /// `GScript::GetMoonPercentage`.
@@ -413,6 +492,12 @@ impl Reader {
     }
 }
 
+/// A mist's 0xAARRGGBB colour with the opacity it is drawn at now.
+fn mist_color(argb: u32, alpha: u32) -> [f32; 4] {
+    let [_, r, g, b] = argb.to_be_bytes().map(|c| c as f32 / 255.0);
+    [r, g, b, alpha.min(255) as f32 / 255.0]
+}
+
 fn words(b: &[u8]) -> Vec<u32> {
     b.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect()
 }
@@ -476,6 +561,13 @@ mod tests {
         assert_eq!(at(5.5), 1.5);
         assert_eq!(at(8.25), 0.5);
         assert_eq!(at(15.75), 0.5);
+    }
+
+    #[test]
+    fn mist_colour_takes_the_opacity_it_has_now() {
+        // The grey most of Land 1's mists have, half faded out.
+        assert_eq!(mist_color(0x8080_8080, 0x40), [128.0 / 255.0, 128.0 / 255.0, 128.0 / 255.0, 64.0 / 255.0]);
+        assert_eq!(mist_color(0x535B_80A1, 0x53)[2], 161.0 / 255.0);
     }
 
     #[test]

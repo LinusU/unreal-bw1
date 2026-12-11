@@ -40,6 +40,7 @@ TUniquePtr<FBW1Bridge> FBW1Bridge::Start(const FString& LibraryPath, const FStri
 	Resolve(B->LastErrorFn, TEXT("bw1_last_error"));
 	Resolve(B->PollFn, TEXT("bw1_poll"));
 	Resolve(B->EntitiesFn, TEXT("bw1_entities"));
+	Resolve(B->MistsFn, TEXT("bw1_mists"));
 	Resolve(B->MouseMoveFn, TEXT("bw1_mouse_move"));
 	Resolve(B->MouseButtonFn, TEXT("bw1_mouse_button"));
 	Resolve(B->WheelFn, TEXT("bw1_wheel"));
@@ -62,16 +63,18 @@ TUniquePtr<FBW1Bridge> FBW1Bridge::Start(const FString& LibraryPath, const FStri
 	return B;
 }
 
-EBW1Poll FBW1Bridge::Poll(FBW1StatusRaw& OutStatus, TConstArrayView<FBW1EntityRaw>& OutEntities)
+EBW1Poll FBW1Bridge::Poll(FBW1StatusRaw& OutStatus, TConstArrayView<FBW1EntityRaw>& OutEntities, TConstArrayView<FBW1MistRaw>& OutMists)
 {
 	FMemory::Memzero(OutStatus);
 	const int32 Result = PollFn(Handle, &OutStatus);
 	if (Result != 1)
 	{
 		OutEntities = {};
+		OutMists = {};
 		return Result == 2 ? EBW1Poll::Exited : EBW1Poll::Failed;
 	}
 	OutEntities = TConstArrayView<FBW1EntityRaw>(EntitiesFn(Handle), OutStatus.EntityCount);
+	OutMists = TConstArrayView<FBW1MistRaw>(MistsFn(Handle), OutStatus.MistCount);
 	return EBW1Poll::Running;
 }
 

@@ -43,6 +43,19 @@ extern "C"
 		float Moon;
 	};
 
+	/** A patch of mist lying on the ground. */
+	struct FBW1MistRaw
+	{
+		uint32 Id;
+		/** Its middle, on the ground. */
+		float Origin[3];
+		float RadiusCm;
+		/** How tall it is, as a multiple of what a patch that wide usually is. */
+		float Height;
+		/** Red, green, blue and opacity, 0 to 1. */
+		float Color[4];
+	};
+
 	struct FBW1StatusRaw
 	{
 		uint64 Frame;
@@ -52,6 +65,7 @@ extern "C"
 		uint32 InGame;
 		FBW1CameraRaw Camera;
 		FBW1SkyRaw Sky;
+		uint32 MistCount;
 	};
 }
 
@@ -74,7 +88,7 @@ public:
 	static TUniquePtr<FBW1Bridge> Start(const FString& LibraryPath, const FString& ConfigJson, FString& OutError);
 
 	/** Fetch the newest snapshot. */
-	EBW1Poll Poll(FBW1StatusRaw& OutStatus, TConstArrayView<FBW1EntityRaw>& OutEntities);
+	EBW1Poll Poll(FBW1StatusRaw& OutStatus, TConstArrayView<FBW1EntityRaw>& OutEntities, TConstArrayView<FBW1MistRaw>& OutMists);
 	FString GetError() const;
 
 	void MouseMove(float U, float V, float Aspect);
@@ -102,6 +116,7 @@ private:
 	const char* (*LastErrorFn)() = nullptr;
 	int32 (*PollFn)(void*, FBW1StatusRaw*) = nullptr;
 	const FBW1EntityRaw* (*EntitiesFn)(void*) = nullptr;
+	const FBW1MistRaw* (*MistsFn)(void*) = nullptr;
 	void (*MouseMoveFn)(void*, float, float, float) = nullptr;
 	void (*MouseButtonFn)(void*, uint32, int32) = nullptr;
 	void (*WheelFn)(void*, int32) = nullptr;

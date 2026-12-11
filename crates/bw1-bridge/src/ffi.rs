@@ -46,6 +46,20 @@ pub struct Bw1Entity {
     pub origin: [f32; 3],
 }
 
+/// A patch of mist on the ground.
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+pub struct Bw1Mist {
+    pub id: u32,
+    /// Its middle, in Unreal centimetres.
+    pub origin: [f32; 3],
+    pub radius_cm: f32,
+    /// How tall it is, as a multiple of what a patch that wide usually is.
+    pub height: f32,
+    /// Red, green, blue and opacity, 0 to 1.
+    pub color: [f32; 4],
+}
+
 /// The game's time of day (see [`crate::game::Sky`]).
 #[repr(C)]
 #[derive(Default)]
@@ -73,11 +87,13 @@ pub struct Bw1Status {
     pub in_game: u32,
     pub camera: Bw1Camera,
     pub sky: Bw1Sky,
+    pub mist_count: u32,
 }
 
 pub struct Handle {
     runner: Runner,
     entities: Vec<Bw1Entity>,
+    mists: Vec<Bw1Mist>,
     frame: Option<std::sync::Arc<crate::session::Frame>>,
 }
 
@@ -94,7 +110,7 @@ fn ue(v: [f32; 3], s: f32) -> [f32; 3] {
 pub unsafe extern "C" fn bw1_start(config_json: *const c_char) -> *mut Handle {
     let text = unsafe { CStr::from_ptr(config_json) }.to_string_lossy();
     match serde_json::from_str::<Config>(&text) {
-        Ok(cfg) => Box::into_raw(Box::new(Handle { runner: Runner::start(cfg), entities: Vec::new(), frame: None })),
+        Ok(cfg) => Box::into_raw(Box::new(Handle { runner: Runner::start(cfg), entities: Vec::new(), mists: Vec::new(), frame: None })),
         Err(e) => {
             set_error(format!("bad config: {e}"));
             std::ptr::null_mut()
@@ -185,7 +201,22 @@ pub unsafe extern "C" fn bw1_poll(h: *mut Handle, out: *mut Bw1Status) -> i32 {
         });
     }
     out.entity_count = h.entities.len() as u32;
+    h.mists.clear();
+    h.mists.extend(snap.mists.iter().map(|m| Bw1Mist {
+        id: m.id,
+        origin: ue(m.position, 100.0),
+        radius_cm: m.radius * 100.0,
+        height: m.height,
+        color: m.color,
+    }));
+    out.mist_count = h.mists.len() as u32;
     1
+}
+
+/// The mists of the last poll: `mist_count` of them.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bw1_mists(h: *mut Handle) -> *const Bw1Mist {
+    unsafe { &*h }.mists.as_ptr()
 }
 
 /// Pointer to the entities copied by the last [`bw1_poll`].

@@ -9,6 +9,7 @@
 
 class ABW1Effect;
 class ABW1Sky;
+class UStaticMeshComponent;
 class UCameraComponent;
 class UInstancedStaticMeshComponent;
 class UMaterialInterface;
@@ -85,6 +86,10 @@ public:
 	UPROPERTY(EditAnywhere, Config, Category = "Black & White|Light")
 	float Exposure = -0.6f;
 
+	/** How thick the game's mists are drawn, 1 being as meant. */
+	UPROPERTY(EditAnywhere, Config, Category = "Black & White|Light")
+	float MistDensity = 1.f;
+
 	/** Colour saturation, 1 being unchanged. */
 	UPROPERTY(EditAnywhere, Config, Category = "Black & White|Light")
 	float Saturation = 1.f;
@@ -137,6 +142,8 @@ private:
 	/** Spawn, move and remove the glows that belong to some of these entities. */
 	void ApplyEffects(TConstArrayView<FBW1EntityRaw> Entities);
 	void ClearEffects();
+	/** Put a ball of mist where the game has each of these, and take away the rest. */
+	void ApplyMists(TConstArrayView<FBW1MistRaw> Patches);
 	void ForwardMouse();
 	void SetShowOriginal(bool bOn);
 	void ShapeWindow();
@@ -152,6 +159,11 @@ private:
 	/** By entity id. */
 	UPROPERTY(Transient)
 	TMap<uint32, TObjectPtr<ABW1Effect>> Effects;
+
+	/** By the game's id: the ball each mist is drawn in, and what it was last given. */
+	UPROPERTY(Transient)
+	TMap<uint32, TObjectPtr<UStaticMeshComponent>> Mists;
+	TMap<uint32, FBW1MistRaw> MistsShown;
 
 	uint64 LastFrame = 0;
 	FBW1CameraRaw PrevCamera = {};
@@ -179,5 +191,6 @@ private:
 	/** Cursor in the game picture (0..1) when the comparison was asked for. */
 	FVector2D CompareCursor = FVector2D(-1.0, -1.0);
 	TArray<FBW1EntityRaw> CompareEntities;
+	TArray<FBW1MistRaw> CompareMists;
 	FDelegateHandle ScreenshotHandle;
 };

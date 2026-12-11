@@ -11,6 +11,7 @@
 #include "Engine/Texture2D.h"
 #include "HAL/IConsoleManager.h"
 #include "Engine/Texture2DArray.h"
+#include "Engine/VolumeTexture.h"
 #include "FileHelpers.h"
 #include "IImageWrapper.h"
 #include "IImageWrapperModule.h"
@@ -34,6 +35,9 @@
 #include "Materials/MaterialExpressionVertexInterpolator.h"
 #include "Materials/MaterialExpressionVertexNormalWS.h"
 #include "Materials/MaterialExpressionPixelDepth.h"
+#include "Materials/MaterialExpressionSceneDepth.h"
+#include "Materials/MaterialExpressionSkyAtmosphereLightDirection.h"
+#include "Materials/MaterialExpressionTextureObject.h"
 #include "Materials/MaterialExpressionAdd.h"
 #include "Materials/MaterialExpressionScalarParameter.h"
 #include "Materials/MaterialExpressionSkyAtmosphereLightIlluminance.h"
@@ -1477,6 +1481,304 @@ return Out;
 		Save(M);
 	}
 
+	/**
+	 * A box of smooth noise that repeats in every direction, for mist to be cut out
+	 * of: billows in red, the wisps at their edges in green.
+	 */
+	UVolumeTexture* MakeMistNoise()
+	{
+		constexpr int32 N = 64;
+		auto Lattice = [](int32 X, int32 Y, int32 Z, int32 Period, uint32 Seed)
+		{
+			const auto Wrap = [Period](int32 V) { return uint32(((V % Period) + Period) % Period); };
+			uint32 H = Wrap(X) * 374761393u + Wrap(Y) * 668265263u + Wrap(Z) * 2246822519u + Seed * 3266489917u;
+			H = (H ^ (H >> 13)) * 1274126177u;
+			return float((H ^ (H >> 16)) & 0xffff) / 65535.f;
+		};
+		// Value noise with `Period` cells to the box.
+		auto Value = [&Lattice](const FVector3f& At, int32 Period, uint32 Seed)
+		{
+			const FVector3f P = At * float(Period);
+			const FIntVector I(FMath::FloorToInt32(P.X), FMath::FloorToInt32(P.Y), FMath::FloorToInt32(P.Z));
+			FVector3f F(P.X - I.X, P.Y - I.Y, P.Z - I.Z);
+			F = F * F * (FVector3f(3.f) - 2.f * F);
+			float Corners[2][2][2];
+			for (int32 k = 0; k < 8; ++k)
+			{
+				Corners[k & 1][(k >> 1) & 1][k >> 2] = Lattice(I.X + (k & 1), I.Y + ((k >> 1) & 1), I.Z + (k >> 2), Period, Seed);
+			}
+			const auto Along = [&](int32 Y, int32 Z) { return FMath::Lerp(Corners[0][Y][Z], Corners[1][Y][Z], F.X); };
+			return FMath::Lerp(FMath::Lerp(Along(0, 0), Along(1, 0), F.Y), FMath::Lerp(Along(0, 1), Along(1, 1), F.Y), F.Z);
+		};
+		// Sums of noise bunch up around a half: spread them over the whole range.
+		const auto Spread = [](float V, float By) { return uint8(FMath::Clamp((V - 0.5f) * By + 0.5f, 0.f, 1.f) * 255.f); };
+		TArray<uint8> Bgra;
+		Bgra.SetNumUninitialized(N * N * N * 4);
+		uint8* Out = Bgra.GetData();
+		for (int32 Z = 0; Z < N; ++Z)
+		{
+			for (int32 Y = 0; Y < N; ++Y)
+			{
+				for (int32 X = 0; X < N; ++X, Out += 4)
+				{
+					const FVector3f P((X + 0.5f) / N, (Y + 0.5f) / N, (Z + 0.5f) / N);
+					const float Billow = 0.5f * Value(P, 4, 1) + 0.3f * Value(P, 8, 2) + 0.2f * Value(P, 16, 3);
+					const float Wisp = 0.55f * Value(P, 8, 4) + 0.3f * Value(P, 16, 5) + 0.15f * Value(P, 32, 6);
+					Out[0] = 0;
+					Out[1] = Spread(Wisp, 2.6f);
+					Out[2] = Spread(Billow, 2.4f);
+					Out[3] = 255;
+				}
+			}
+		}
+		UVolumeTexture* Tex = NewAsset<UVolumeTexture>(FString(Root) / TEXT("Textures"), TEXT("T_MistNoise"));
+		Tex->Source.Init(N, N, N, 1, TSF_BGRA8, Bgra.GetData());
+		Tex->SRGB = false;
+		Tex->CompressionSettings = TC_VectorDisplacementmap;
+		Tex->MipGenSettings = TMGS_NoMipmaps;
+		Tex->NeverStream = true;
+		Tex->AddressMode = TA_Wrap;
+		Tex->PostEditChange();
+		Save(Tex);
+		return Tex;
+	}
+
+	/**
+	 * Mist, worked out along the line of sight through a ball of it: a layer that lies
+	 * on the ground and thins out upwards and towards the ball's edge, with drifting
+	 * billows cut out of it. It is lit by the sun and the moon as the air leaves them,
+	 * in the shadow of the land, and by the sky.
+	 */
+	const TCHAR* MistShader = TEXT(R"(
+struct FBW1Mist
+{
+	Texture2D HeightTex;
+	SamplerState HeightSmp;
+	Texture3D NoiseTex;
+	SamplerState NoiseSmp;
+	float3 C;
+	float R;
+	float Tall;
+	float T;
+
+	float Ground(float2 P)
+	{
+		float2 UV = ((P - float2(ORIGIN)) / SPACING + 0.5) / SIZE;
+		return max(Texture2DSampleLevel(HeightTex, HeightSmp, UV, 0).r, SEA);
+	}
+	// How much mist there is at P, H above the ground: 0 to 1.
+	float Amount(float3 P, float H, bool bWisps)
+	{
+		float Edge = 1 - smoothstep(0.6, 1.0, length(P - C) / R);
+		if (Edge <= 0 || H < -60 || H > 1.4 * Tall)
+		{
+			return 0;
+		}
+		// Mist lies in layers: its shapes are flatter than they are wide.
+		float3 Q = P * float3(1, 1, 2.4);
+		float Billow = Texture3DSampleLevel(NoiseTex, NoiseSmp, Q / 4600.0 + float3(0.012, 0.007, -0.004) * T, 0).r;
+		// It stands taller in some places than in others.
+		float Top = Tall * (0.95 + 0.45 * sin(P.x / 2300.0 + 0.05 * T) * sin(P.y / 3100.0 + 1.7 - 0.03 * T));
+		float Layer = smoothstep(-60, 140, H) * (1 - smoothstep(0.15 * Top, Top, H));
+		float A = saturate((Edge * Layer * 1.5 - (1 - Billow) * 0.9) / 0.7);
+		if (bWisps && A > 0)
+		{
+			float Wisp = Texture3DSampleLevel(NoiseTex, NoiseSmp, Q / 1700.0 + float3(-0.021, 0.026, 0.013) * T, 0).g;
+			A = saturate(A - (1 - Wisp) * 0.45 * (1 - 0.55 * A));
+		}
+		return A;
+	}
+	// How much of a light in direction L reaches P past the land.
+	// Looked for at a few distances, spread differently for each pixel and frame.
+	float Reached(float3 P, float3 L, float Spread)
+	{
+		float Hidden = 0;
+		float D = 900 * (1 + Spread);
+		for (int k = 0; k < 8; k++)
+		{
+			Hidden = max(Hidden, smoothstep(-0.06 * D, 0.06 * D, Ground(P.xy + L.xy * D) - (P.z + L.z * D)));
+			D *= 2;
+		}
+		return 1 - Hidden;
+	}
+	// Light scattered mostly onwards, some of it every way.
+	float Phase(float Cos)
+	{
+		float G = 0.7;
+		float Onward = (1 - G * G) / (12.566 * pow(1 + G * G - 2 * G * Cos, 1.5));
+		return 0.15 + 0.4 * Onward;
+	}
+};
+FBW1Mist S;
+S.HeightTex = Heights;
+S.HeightSmp = HeightsSampler;
+S.NoiseTex = Noise;
+S.NoiseSmp = NoiseSampler;
+S.C = Centre;
+S.R = Radius;
+S.Tall = Tall;
+S.T = T;
+
+float3 Ray = WorldPos - Eye;
+float Reach = length(Ray);
+Ray /= Reach;
+// Where the line of sight is inside the ball, and in front of what is behind it.
+float3 From = Eye - Centre;
+float B = dot(From, Ray);
+float Inside = B * B - dot(From, From) + Radius * Radius;
+if (Inside <= 0)
+{
+	return 0;
+}
+float T0 = max(-B - sqrt(Inside), 0);
+float T1 = min(-B + sqrt(Inside), Reach * SceneDepth / max(PixelDepth, 1));
+if (T1 <= T0)
+{
+	return 0;
+}
+
+float3 SunTo = normalize(SunDirection);
+float3 MoonTo = normalize(MoonDirection);
+float SunPhase = S.Phase(dot(Ray, SunTo));
+float MoonPhase = S.Phase(dot(Ray, MoonTo));
+// The sky's light from above, as the engine holds it for whatever the sky lights.
+float4 Up = float4(0, 0, 1, 1);
+float3 Sky = max(0, float3(dot(View.SkyIrradianceEnvironmentMap[0], Up), dot(View.SkyIrradianceEnvironmentMap[1], Up), dot(View.SkyIrradianceEnvironmentMap[2], Up)))
+	* View.SkyLightColor.rgb;
+
+const int Steps = 12;
+float Dt = (T1 - T0) / Steps;
+// Each pixel starts a little further along, differently each frame, so the steps
+// do not show as bands once the frames are blended.
+float Start = InterleavedGradientNoise(Parameters.SvPosition.xy, View.StateFrameIndexMod8);
+float Through = 1;
+float3 Light = 0;
+float SunReached = 1;
+// The land's shadow is looked for where the line of sight meets the mist, and once
+// more when half of what is behind is hidden: a patch is thin, so that is enough.
+int Looked = dot(SunLight, 1) > 0.0001 ? 0 : 2;
+for (int i = 0; i < Steps; i++)
+{
+	float3 P = Eye + Ray * (T0 + (i + Start) * Dt);
+	float H = P.z - S.Ground(P.xy);
+	float A = S.Amount(P, H, true);
+	if (A <= 0)
+	{
+		continue;
+	}
+	if (Looked == 0 || (Looked == 1 && Through < 0.55))
+	{
+		// Mist in the shade still has some of the sun, from the lit mist and land by it.
+		SunReached = lerp(0.06, 1, S.Reached(P, SunTo, frac(Start + 0.37 * i)));
+		Looked++;
+	}
+	// Mist between here and the light dims it: less so than it would a single ray,
+	// since light finds its way round.
+	float Above = min(max(Tall - H, 0) / max(SunTo.z, 0.2), Radius);
+	float Dimmed = Density * Above * 0.5 * (A + S.Amount(P + SunTo * 0.25 * Above, H + SunTo.z * 0.25 * Above, false));
+	float Own = max(exp(-Dimmed), 0.7 * exp(-0.25 * Dimmed));
+	float3 Lit = SunLight * SunReached * Own * SunPhase + MoonLight * Own * MoonPhase + Sky * Ambient * (0.6 + 0.4 * saturate(H / Tall));
+	float Kept = exp(-A * Density * Dt);
+	Light += Through * (1 - Kept) * Lit;
+	Through *= Kept;
+	if (Through < 0.02)
+	{
+		break;
+	}
+}
+return float4(Light * Tint, 1 - Through);
+)");
+
+	UMaterial* MakeMistMaterial(const FHeights& Heights, float SeaLevel)
+	{
+		UVolumeTexture* NoiseTexture = MakeMistNoise();
+		UMaterial* M = NewAsset<UMaterial>(FString(Root) / TEXT("Materials"), TEXT("M_FxMist"));
+		M->SetShadingModel(MSM_Unlit);
+		// What the mist adds and how much it hides are worked out together.
+		M->BlendMode = BLEND_AlphaComposite;
+		// The mesh is only the ball the mist is in, and is drawn from its inside: its
+		// far side must draw even where the land is nearer.
+		M->bDisableDepthTest = true;
+		M->TwoSided = false;
+
+		auto Scalar = [M](const TCHAR* Name, float Default, int32 Y)
+		{
+			auto* P = Expr<UMaterialExpressionScalarParameter>(M, -1300, Y);
+			P->ParameterName = Name;
+			P->DefaultValue = Default;
+			return P;
+		};
+		auto Vector = [M](const TCHAR* Name, const FLinearColor& Default, int32 Y)
+		{
+			auto* P = Expr<UMaterialExpressionVectorParameter>(M, -1300, Y);
+			P->ParameterName = Name;
+			P->DefaultValue = Default;
+			return P;
+		};
+		auto* WorldPos = Expr<UMaterialExpressionWorldPosition>(M, -1300, -600);
+		auto* Eye = Expr<UMaterialExpressionCameraPositionWS>(M, -1300, -500);
+		auto* SceneDepth = Expr<UMaterialExpressionSceneDepth>(M, -1300, -400);
+		auto* PixelDepth = Expr<UMaterialExpressionPixelDepth>(M, -1300, -300);
+		auto* Time = Expr<UMaterialExpressionTime>(M, -1300, -200);
+		auto* Map = Expr<UMaterialExpressionTextureObject>(M, -1300, -100);
+		Map->Texture = Heights.Texture;
+		Map->SamplerType = SAMPLERTYPE_LinearGrayscale;
+		auto* Noise = Expr<UMaterialExpressionTextureObject>(M, -1300, 0);
+		Noise->Texture = NoiseTexture;
+		Noise->SamplerType = SAMPLERTYPE_LinearColor;
+		auto* SunLight = Expr<UMaterialExpressionSkyAtmosphereLightIlluminance>(M, -1300, 900);
+		SunLight->LightIndex = 0;
+		SunLight->WorldPosition.Connect(0, WorldPos);
+		auto* SunDirection = Expr<UMaterialExpressionSkyAtmosphereLightDirection>(M, -1300, 1000);
+		SunDirection->LightIndex = 0;
+		auto* MoonLight = Expr<UMaterialExpressionSkyAtmosphereLightIlluminance>(M, -1300, 1100);
+		MoonLight->LightIndex = 1;
+		MoonLight->WorldPosition.Connect(0, WorldPos);
+		auto* MoonDirection = Expr<UMaterialExpressionSkyAtmosphereLightDirection>(M, -1300, 1200);
+		MoonDirection->LightIndex = 1;
+
+		FString Code = MistShader;
+		Code.ReplaceInline(TEXT("ORIGIN"), *FString::Printf(TEXT("%f, %f"), Heights.Origin.X, Heights.Origin.Y), ESearchCase::CaseSensitive);
+		Code.ReplaceInline(TEXT("SPACING"), *FString::Printf(TEXT("%f"), Heights.Spacing), ESearchCase::CaseSensitive);
+		Code.ReplaceInline(TEXT("SIZE"), *FString::Printf(TEXT("%d.0"), Heights.Size), ESearchCase::CaseSensitive);
+		Code.ReplaceInline(TEXT("SEA"), *FString::Printf(TEXT("%.2f"), SeaLevel), ESearchCase::CaseSensitive);
+		auto* Mist = Custom(M, -700, 0, Code, CMOT_Float4,
+			{ TEXT("WorldPos"), TEXT("Eye"), TEXT("SceneDepth"), TEXT("PixelDepth"), TEXT("T"), TEXT("Heights"), TEXT("Noise"),
+				TEXT("Centre"), TEXT("Radius"), TEXT("Tall"), TEXT("Density"), TEXT("Tint"), TEXT("Ambient"),
+				TEXT("SunLight"), TEXT("SunDirection"), TEXT("MoonLight"), TEXT("MoonDirection") });
+		UMaterialExpression* const Inputs[] = { WorldPos, Eye, SceneDepth, PixelDepth, Time, Map, Noise,
+			Vector(TEXT("Centre"), FLinearColor(0.f, 0.f, 0.f), 100), Scalar(TEXT("Radius"), 3000.f, 250), Scalar(TEXT("Tall"), 1200.f, 330),
+			Scalar(TEXT("Density"), 0.0004f, 410), Vector(TEXT("Tint"), FLinearColor(1.f, 1.f, 1.f), 490), Scalar(TEXT("Ambient"), 0.7f, 640),
+			SunLight, SunDirection, MoonLight, MoonDirection };
+		for (int32 i = 0; i < UE_ARRAY_COUNT(Inputs); ++i)
+		{
+			Mist->Inputs[i].Input.Connect(0, Inputs[i]);
+		}
+		auto* Colour = Expr<UMaterialExpressionComponentMask>(M, -350, -50);
+		Colour->R = Colour->G = Colour->B = true;
+		Colour->A = false;
+		Colour->Input.Connect(0, Mist);
+		auto* Hidden = Expr<UMaterialExpressionComponentMask>(M, -350, 100);
+		Hidden->R = Hidden->G = Hidden->B = false;
+		Hidden->A = true;
+		Hidden->Input.Connect(0, Mist);
+		UMaterialEditingLibrary::ConnectMaterialProperty(Colour, TEXT(""), MP_EmissiveColor);
+		UMaterialEditingLibrary::ConnectMaterialProperty(Hidden, TEXT(""), MP_Opacity);
+
+		// Nothing translucent draws from under the water, so the part of the ball that
+		// would be down there is flattened onto the surface. Only the outline matters:
+		// the mist is worked out from the line of sight, not from the mesh.
+		auto* Vertex = Expr<UMaterialExpressionWorldPosition>(M, -700, 500);
+		Vertex->WorldPositionShaderOffset = WPT_ExcludeAllShaderOffsets;
+		auto* Afloat = Custom(M, -350, 500,
+			FString::Printf(TEXT("return float3(0, 0, max(%.2f - Vertex.z, 0));"), SeaLevel + 30.f), CMOT_Float3, { TEXT("Vertex") });
+		Afloat->Inputs[0].Input.Connect(0, Vertex);
+		UMaterialEditingLibrary::ConnectMaterialProperty(Afloat, TEXT(""), MP_WorldPositionOffset);
+		UMaterialEditingLibrary::RecompileMaterial(M);
+		Save(M);
+		return M;
+	}
+
 	struct FMaterialKey
 	{
 		FString Texture;
@@ -1759,6 +2061,7 @@ int32 UBW1ImportCommandlet::Main(const FString& Params)
 	UMaterial* SkyMaterial = MakeSkyMaterial();
 	MakeMoteMaterial();
 	MakeBeamMaterial();
+	MakeMistMaterial(Heights, Frame.SeaLevel);
 
 	// Meshes: imported, or with -SkipMeshes those of an earlier run.
 	TArray<UStaticMesh*> Meshes;

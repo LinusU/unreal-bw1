@@ -75,6 +75,7 @@ draw the recorded camera and objects again without running the game. It writes
 - Objects: the draw list that `GLandscape::PreDraw` fills each frame. Each one has a 3×4 matrix and a mesh pointer, and the pointer's index in the mesh pack is the `AllMeshes.g3d` index. Meshes the game loads from their own files (the temple, the intro family, creatures) are exported too, from index 1000. The bridge parses those from game memory once per pointer and matches them by shape, since the game fills in their bounding boxes on load.
 - Input: the cursor position is normalised to the game's 4:3 view. The vertical position is scaled so a point under the cursor in Unreal is the same point in the game, even with a wider window.
 - Time: the game's visual hour at `0xBF3380`, its day and night thresholds at `0xFA2694` and the moon's phase at `0xFA2724`. See [Time of day](#time-of-day).
+- Mist: the list of `Mist` things at `0x205C24` in `GGame` (`0xD0195C`), each with its `LH3DMist` for where it is and how it is drawn now. See [Mist](#mist).
 - Terrain: a 2017² heightmap of the island and the sea around it (eight samples per game cell), and two paint maps that say what the game's land textures stand for at each point. See [Terrain](#terrain).
 
 ## Terrain
@@ -148,6 +149,37 @@ and is drawn at noon.
 A map imported before this has no sky actor: run `BW1Import -SkipMeshes` once. The
 bridge library and the Unreal module share the layout of what is sent each frame,
 so build both.
+
+## Mist
+
+A level script puts patches of mist on the land with `CREATE_MIST`, and can fade
+them in and out; Land 1 has seventeen, most of them in the valley. Each is a
+`Mist` in a list the game keeps, drawn as a flat-coloured dome that reaches 20 m times
+its scale. The bridge reads the list every frame: where each patch is, how far it
+reaches, its colour, and the opacity it has just then.
+
+Unreal draws each one as a volume instead. `M_FxMist`, on a ball around the patch,
+steps along the line of sight through it and adds up what mist is there:
+
+- The mist is a layer that lies on the ground, read from the land's height map,
+  and on the water. It thins out upwards and towards the edge of the patch, and
+  drifting noise cuts billows and wisps out of it.
+- The sun and the moon light it with the colour the air leaves them, more strongly
+  seen against the light, and not where the land shades it: the height map says
+  that too. The sky's own light does the rest. So it turns gold at dusk and blue
+  under the moon along with everything else.
+- It ends softly at whatever stands in it, since it is only counted up to the
+  nearest surface.
+
+The game adds a patch's colour to the picture, so a dark one hardly shows. Here
+that sets how thick the patch is, and its hue tints it a little. `MistDensity`
+under `[/Script/BW1.BW1World]` in `unreal/BW1/Config/DefaultGame.ini` scales all
+of them. A comparison's `info.json` records the mists, and a replay draws them.
+
+The material and its noise texture are made by the `BW1Import` commandlet, so a
+project imported before this needs importing again (`-SkipMeshes -MaterialsOnly`
+is enough). The bridge library and the Unreal module pass the mists in a struct
+they both know: build both.
 
 ## Tools
 

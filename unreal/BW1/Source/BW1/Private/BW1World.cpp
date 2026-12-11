@@ -151,9 +151,10 @@ void ABW1World::Tick(float DeltaSeconds)
 	if (Bridge)
 	{
 		TConstArrayView<FBW1EntityRaw> Entities;
+		TConstArrayView<FBW1MistRaw> Patches;
 		// Asked before polling, so a held game's poll is of the held frame.
 		const bool bHeld = Compare == ECompare::AwaitingHold && Bridge->IsHeld();
-		const EBW1Poll Poll = Bridge->Poll(Status, Entities);
+		const EBW1Poll Poll = Bridge->Poll(Status, Entities, Patches);
 		if (Poll == EBW1Poll::Exited)
 		{
 			// Quitting from the game's own menu quits the whole thing. Dropping the
@@ -171,8 +172,9 @@ void ABW1World::Tick(float DeltaSeconds)
 		}
 		else if (!Status.InGame)
 		{
-			// Another land may come next, with its temples elsewhere.
+			// Another land may come next, with its temples and mists elsewhere.
 			ClearEffects();
+			ApplyMists({});
 		}
 		else if (Status.Frame != LastFrame)
 		{
@@ -200,6 +202,7 @@ void ABW1World::Tick(float DeltaSeconds)
 			CameraBlendStart = Now;
 			LastFrame = Status.Frame;
 			ApplyEntities(Entities);
+			ApplyMists(Patches);
 			if (Sky)
 			{
 				Sky->SetTime(Status.Sky, /*bAtOnce=*/false);
@@ -210,6 +213,7 @@ void ABW1World::Tick(float DeltaSeconds)
 			// Show exactly the held camera, not a blend towards it.
 			PrevCamera = NextCamera = Status.Camera;
 			CompareEntities = Entities;
+			CompareMists = Patches;
 			Compare = ECompare::Settling;
 			// Lumen and streaming need longer if we were not rendering the world.
 			CompareFramesLeft = bCompareFromOriginal ? 120 : 30;
@@ -394,6 +398,90 @@ void ABW1World::ClearEffects()
 		}
 	}
 	Effects.Empty();
+}
+
+void ABW1World::ApplyMists(TConstArrayView<FBW1MistRaw> Patches)
+{
+	const int32 Before = Mists.Num();
+	// Made by the BW1Import commandlet.
+	static const TCHAR* MaterialPath = TEXT("/Game/Imported/Materials/M_FxMist.M_FxMist");
+	static const TCHAR* SpherePath = TEXT("/Engine/BasicShapes/Sphere.Sphere");
+	// The game adds a mist's colour to the picture, so how bright the colour is counts
+	// as much as its opacity: the dark ones are barely there. Most are a half-opaque
+	// mid grey, which is 1 here.
+	const auto Weight = [](const FBW1MistRaw& P) { return 4.f * P.Color[3] * FMath::Max3(P.Color[0], P.Color[1], P.Color[2]); };
+
+	TSet<uint32> Seen;
+	for (const FBW1MistRaw& P : Patches)
+	{
+		if (Weight(P) < 0.02f || P.RadiusCm < 1.f)
+		{
+			continue;
+		}
+		Seen.Add(P.Id);
+		if (const FBW1MistRaw* Shown = MistsShown.Find(P.Id); Shown && FMemory::Memcmp(Shown, &P, sizeof(P)) == 0)
+		{
+			continue;
+		}
+		TObjectPtr<UStaticMeshComponent>& Ball = Mists.FindOrAdd(P.Id);
+		if (!Ball)
+		{
+			UStaticMesh* Sphere = LoadObject<UStaticMesh>(nullptr, SpherePath);
+			UMaterialInterface* Material = LoadObject<UMaterialInterface>(nullptr, MaterialPath);
+			if (!Sphere || !Material)
+			{
+				UE_LOG(LogBW1, Warning, TEXT("No mist material: run the BW1Import commandlet again"));
+				Mists.Remove(P.Id);
+				return;
+			}
+			Ball = NewObject<UStaticMeshComponent>(this);
+			Ball->SetupAttachment(RootComponent);
+			Ball->SetMobility(EComponentMobility::Movable);
+			Ball->SetStaticMesh(Sphere);
+			Ball->SetCastShadow(false);
+			Ball->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+			Ball->bVisibleInRayTracing = false;
+			Ball->bAffectDynamicIndirectLighting = false;
+			// The material looks through the ball from its far side, so that it still
+			// draws with the camera inside.
+			Ball->SetReverseCulling(true);
+			Ball->SetMaterial(0, UMaterialInstanceDynamic::Create(Material, Ball));
+			Ball->RegisterComponent();
+		}
+		MistsShown.Add(P.Id, P);
+		const FVector Centre(P.Origin[0], P.Origin[1], P.Origin[2]);
+		Ball->SetWorldLocation(Centre);
+		// The engine's sphere is 100 cm across, and its flat faces cut inside that.
+		Ball->SetWorldScale3D(FVector(P.RadiusCm * 2.1f / 100.f));
+		// The game's mist is a dome as tall as it is wide. A layer nearer the ground
+		// reads better as mist once it is lit and has depth.
+		const float Tall = FMath::Clamp(P.RadiusCm * 0.3f, 400.f, 1500.f) * FMath::Max(P.Height, 0.1f);
+		const float Brightest = FMath::Max3(P.Color[0], P.Color[1], P.Color[2]);
+		// Its hue, and no more than a little of it: mist is lit, not painted.
+		const FLinearColor Hue = FLinearColor::FromSRGBColor(FLinearColor(P.Color[0] / Brightest, P.Color[1] / Brightest, P.Color[2] / Brightest).ToFColor(false));
+		UMaterialInstanceDynamic* Instance = CastChecked<UMaterialInstanceDynamic>(Ball->GetMaterial(0));
+		Instance->SetVectorParameterValue(TEXT("Centre"), FLinearColor(float(Centre.X), float(Centre.Y), float(Centre.Z)));
+		Instance->SetScalarParameterValue(TEXT("Radius"), P.RadiusCm);
+		Instance->SetScalarParameterValue(TEXT("Tall"), Tall);
+		Instance->SetScalarParameterValue(TEXT("Density"), 0.0003f * MistDensity * FMath::Min(Weight(P), 2.f));
+		Instance->SetVectorParameterValue(TEXT("Tint"), FMath::Lerp(FLinearColor::White, Hue, 0.5f));
+	}
+	for (auto It = Mists.CreateIterator(); It; ++It)
+	{
+		if (!Seen.Contains(It.Key()))
+		{
+			if (It.Value())
+			{
+				It.Value()->DestroyComponent();
+			}
+			MistsShown.Remove(It.Key());
+			It.RemoveCurrent();
+		}
+	}
+	if (Mists.Num() != Before)
+	{
+		UE_LOG(LogBW1, Log, TEXT("Drawing %d of %d mists"), Mists.Num(), Patches.Num());
+	}
 }
 
 void ABW1World::ApplyEntities(TConstArrayView<FBW1EntityRaw> Entities)
@@ -747,6 +835,13 @@ void ABW1World::SaveCompare(int32 Width, int32 Height, const TArray<FColor>& Ren
 			E.Origin[0], E.Origin[1], E.Origin[2], E.AxisX[0], E.AxisX[1], E.AxisX[2], E.AxisY[0], E.AxisY[1], E.AxisY[2],
 			E.AxisZ[0], E.AxisZ[1], E.AxisZ[2]);
 	}
+	Info += TEXT("\n  ],\n  \"mists\": [");
+	for (int32 i = 0; i < CompareMists.Num(); ++i)
+	{
+		const FBW1MistRaw& P = CompareMists[i];
+		Info += FString::Printf(TEXT("%s\n    { \"id\": %u, \"origin\": [%.1f, %.1f, %.1f], \"radius_cm\": %.1f, \"height\": %.3f, \"color\": [%.4f, %.4f, %.4f, %.4f] }"),
+			i ? TEXT(",") : TEXT(""), P.Id, P.Origin[0], P.Origin[1], P.Origin[2], P.RadiusCm, P.Height, P.Color[0], P.Color[1], P.Color[2], P.Color[3]);
+	}
 	Info += TEXT("\n  ]\n}\n");
 	bOk &= FFileHelper::SaveStringToFile(Info, *(Dir / TEXT("info.json")));
 
@@ -759,6 +854,7 @@ void ABW1World::FinishCompare(const FString& Message)
 	UGameViewportClient::OnScreenshotCaptured().Remove(ScreenshotHandle);
 	Compare = ECompare::Idle;
 	CompareEntities.Empty();
+	CompareMists.Empty();
 	if (Bridge)
 	{
 		Bridge->SetHold(false);
@@ -825,6 +921,26 @@ bool ABW1World::LoadReplay(const FString& Dir)
 	PrevCamera = Cam;
 	ApplyCamera(Cam, 1.f);
 	ApplyEntities(Entities);
+	// Older comparisons recorded no mist either.
+	TArray<FBW1MistRaw> Patches;
+	const TArray<TSharedPtr<FJsonValue>>* MistValues = nullptr;
+	if (Info->TryGetArrayField(TEXT("mists"), MistValues))
+	{
+		for (const TSharedPtr<FJsonValue>& Value : *MistValues)
+		{
+			const TSharedPtr<FJsonObject> J = Value->AsObject();
+			FBW1MistRaw P = {};
+			P.Height = 1.f;
+			J->TryGetNumberField(TEXT("id"), P.Id);
+			J->TryGetNumberField(TEXT("radius_cm"), P.RadiusCm);
+			J->TryGetNumberField(TEXT("height"), P.Height);
+			if (Numbers(J, TEXT("origin"), P.Origin, 3) && Numbers(J, TEXT("color"), P.Color, 4))
+			{
+				Patches.Add(P);
+			}
+		}
+	}
+	ApplyMists(Patches);
 	// Older comparisons recorded no time of day: they keep the sky's own, which is noon.
 	const TSharedPtr<FJsonObject>* Time = nullptr;
 	if (Sky && Info->TryGetObjectField(TEXT("sky"), Time))
