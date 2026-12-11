@@ -28,8 +28,11 @@ namespace SunAt
 	 * intro's sunset is just inside it). */
 	constexpr float DuskStart = 1.5f;
 	constexpr float DuskEnd = 5.f;
-	/** The game's sky is fully day from here. */
-	constexpr float DayStart = 11.f;
+	/** The game's sky is fully day from here: high enough that the land is lit all over. */
+	constexpr float DayStart = 20.f;
+	/** Game hours after that until the sun is as high as at noon. The game lights its
+	 * whole day alike, so ours must not linger in the long shadows of morning. */
+	constexpr float Climb = 3.f;
 }
 
 ABW1Sky::ABW1Sky()
@@ -127,7 +130,7 @@ float ABW1Sky::SunElevation(const FBW1SkyRaw& Time, float Noon)
 		return Between(Time.DuskEnd, Time.Day, SunAt::DuskEnd, SunAt::DayStart);
 	}
 	// Quickly up in the morning, then slowly over the top.
-	return FMath::Lerp(SunAt::DayStart, Noon, FMath::Sin(Between(Time.Day, 12.f, 0.f, UE_HALF_PI)));
+	return FMath::Lerp(SunAt::DayStart, Noon, FMath::Sin(FMath::Min((T - Time.Day) / SunAt::Climb, 1.f) * UE_HALF_PI));
 }
 
 void ABW1Sky::SetTime(const FBW1SkyRaw& Time, bool bAtOnce)
