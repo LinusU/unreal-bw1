@@ -242,6 +242,11 @@ private:
 	UPROPERTY(Transient)
 	TObjectPtr<ABW1Sky> Sky;
 	TMap<int32, TObjectPtr<UInstancedStaticMeshComponent>> MeshComponents;
+	/** Buildings being built (and their scaffolding), cut off at the height reached, by entity id. */
+	UPROPERTY(Transient)
+	TMap<uint32, TObjectPtr<UStaticMeshComponent>> CutComponents;
+	/** Draw one, cut off Cut of the way up its mesh. */
+	void ApplyCut(uint32 Id, int32 Mesh, const FTransform& Transform, float Cut);
 	/** By entity id. */
 	UPROPERTY(Transient)
 	TMap<uint32, TObjectPtr<ABW1Effect>> Effects;

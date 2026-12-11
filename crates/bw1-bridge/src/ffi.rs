@@ -44,6 +44,8 @@ pub struct Bw1Entity {
     pub axis_y: [f32; 3],
     pub axis_z: [f32; 3],
     pub origin: [f32; 3],
+    /// How much of its height is drawn, from the bottom of its mesh up (1: all).
+    pub cut: f32,
 }
 
 /// A patch of mist on the ground.
@@ -313,6 +315,7 @@ pub unsafe extern "C" fn bw1_poll(h: *mut Handle, out: *mut Bw1Status) -> i32 {
             axis_y: ue(c0, 1.0),
             axis_z: ue(c1, 1.0),
             origin: ue([m[9], m[10], m[11]], 100.0),
+            cut: e.cut,
         });
     }
     out.entity_count = h.entities.len() as u32;

@@ -116,9 +116,8 @@ const OBJ_3D: usize = 0x40;
 const OBJ_SIZE: usize = 0x60;
 /// How far a building is built, 0 to 1 (`MultiMapFixed::GetPercentBuilt`).
 const OBJ_BUILT: usize = 0x5C;
-/// Scaffolding shows until the building is this far built (the game shrinks it
-/// away from 0.8 to 1).
-const SCAFFOLD_UNTIL: f32 = 0.9;
+/// From this far built the game lowers the scaffolding, until it is gone at 1.
+const SCAFFOLD_FROM: f32 = 0.8;
 // GObjectInfo
 const INFO_TYPE: usize = 0x10;
 const INFO_NAME: usize = 0x18;
@@ -199,6 +198,9 @@ pub struct Entity {
     pub sink: f32,
     /// Drawn as a posed mesh in [`Snapshot::posed`] instead.
     pub posed: bool,
+    /// How much of its height is drawn, from the ground up: a building being built
+    /// and its scaffolding are cut off at the top. 1 for everything else.
+    pub cut: f32,
 }
 
 /// A patch of mist lying on the land, as a level script's `CREATE_MIST` puts down.
@@ -492,14 +494,19 @@ impl Reader {
                     is_posed = true;
                 }
             }
+            // A building being built rises to its height built, in its scaffolding
+            // (`MultiMapFixed::DrawBuilding`).
+            let mut cut = 1.0;
             if let Some(&scaffold) = self.scaffolds.get(&mesh) {
                 let built = obj_mem.u32(o + OBJ_BUILT as u32).map_or(1.0, f32::from_bits);
-                if (0.0..SCAFFOLD_UNTIL).contains(&built) {
+                if (0.0..1.0).contains(&built) {
+                    cut = built;
+                    let shown = (1.0 - built) / (1.0 - SCAFFOLD_FROM);
                     // Its own id: objects are 4-aligned, so this is no other's.
-                    out.push(Entity { id: o | 1, serial: 0, mesh: scaffold, mesh_ptr: 0, matrix, object_type, morph: false, sink, posed: false });
+                    out.push(Entity { id: o | 1, serial: 0, mesh: scaffold, mesh_ptr: 0, matrix, object_type, morph: false, sink, posed: false, cut: shown.min(1.0) });
                 }
             }
-            out.push(Entity { id: o, serial: obj_mem.u32(o + OBJ_SERIAL as u32).unwrap_or(0), mesh, mesh_ptr, matrix, object_type, morph, sink, posed: is_posed });
+            out.push(Entity { id: o, serial: obj_mem.u32(o + OBJ_SERIAL as u32).unwrap_or(0), mesh, mesh_ptr, matrix, object_type, morph, sink, posed: is_posed, cut });
         }
         self.advisors(dd, &mut posed)?;
         Ok((out, posed))

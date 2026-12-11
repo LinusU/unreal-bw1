@@ -644,6 +644,7 @@ void ABW1World::ApplyEntities(TConstArrayView<FBW1EntityRaw> Entities)
 	ApplyEffects(Entities);
 	TMap<int32, TArray<FTransform>> ByMesh;
 	TSet<uint32> Forested;
+	TSet<uint32> Cut;
 	for (const FBW1EntityRaw& E : Entities)
 	{
 		const FMatrix M(
@@ -671,12 +672,29 @@ void ABW1World::ApplyEntities(TConstArrayView<FBW1EntityRaw> Entities)
 		{
 			continue; // drawn posed (ApplyPosed)
 		}
+		if (E.Cut < 1.f && Meshes.IsValidIndex(E.Mesh) && Meshes[E.Mesh])
+		{
+			Cut.Add(E.Id);
+			ApplyCut(E.Id, E.Mesh, Transform, E.Cut);
+			continue;
+		}
 		ByMesh.FindOrAdd(E.Mesh >= 0 && (E.Flags & 1) ? E.Mesh | MorphKey : E.Mesh).Add(Transform);
 	}
 	for (auto It = Planted.CreateIterator(); It; ++It)
 	{
 		if (!Forested.Contains(It.Key()))
 		{
+			It.RemoveCurrent();
+		}
+	}
+	for (auto It = CutComponents.CreateIterator(); It; ++It)
+	{
+		if (!Cut.Contains(It.Key()))
+		{
+			if (It.Value())
+			{
+				It.Value()->DestroyComponent();
+			}
 			It.RemoveCurrent();
 		}
 	}
@@ -702,6 +720,59 @@ void ABW1World::ApplyEntities(TConstArrayView<FBW1EntityRaw> Entities)
 		{
 			C->ClearInstances();
 			C->AddInstances(Transforms, /*bShouldReturnIndices=*/false, /*bWorldSpace=*/true);
+		}
+	}
+}
+
+void ABW1World::ApplyCut(uint32 Id, int32 Mesh, const FTransform& Transform, float Cut)
+{
+	TObjectPtr<UStaticMeshComponent>& C = CutComponents.FindOrAdd(Id);
+	UStaticMesh* Source = Meshes[Mesh];
+	if (!C || C->GetStaticMesh() != Source)
+	{
+		if (C)
+		{
+			C->DestroyComponent();
+		}
+		// The mesh's own materials, on the master that cuts off above a height (made
+		// by the BW1Import commandlet).
+		static const TCHAR* CutPath = TEXT("/Game/Imported/Materials/M_ObjectCut.M_ObjectCut");
+		UMaterialInterface* Master = LoadObject<UMaterialInterface>(nullptr, CutPath);
+		UE_CLOG(!Master, LogBW1, Warning, TEXT("No cut material: run the BW1Import commandlet again"));
+		C = NewObject<UStaticMeshComponent>(this);
+		C->SetupAttachment(RootComponent);
+		C->SetMobility(EComponentMobility::Movable);
+		C->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+		C->SetStaticMesh(Source);
+		for (int32 i = 0; Master && i < Source->GetStaticMaterials().Num(); ++i)
+		{
+			UMaterialInterface* Own = Source->GetMaterial(i);
+			UMaterialInstanceDynamic* Instance = UMaterialInstanceDynamic::Create(Master, this);
+			UTexture* Texture = nullptr;
+			if (Own && Own->GetTextureParameterValue(FHashedMaterialParameterInfo(TEXT("BaseTexture")), Texture) && Texture)
+			{
+				Instance->SetTextureParameterValue(TEXT("BaseTexture"), Texture);
+			}
+			FLinearColor Tint = FLinearColor::White;
+			if (Own && Own->GetVectorParameterValue(FHashedMaterialParameterInfo(TEXT("Tint")), Tint))
+			{
+				Instance->SetVectorParameterValue(TEXT("Tint"), Tint);
+			}
+			C->SetMaterial(i, Instance);
+		}
+		C->RegisterComponent();
+	}
+	C->SetWorldTransform(Transform);
+	// The top, in world space: Cut of the way up from where it stands. The game
+	// measures the height on a scale of its own: 27.16 m for the temple, whose mesh
+	// is 22 m tall. Other buildings are taken to be the same.
+	constexpr double GameHeightPerMesh = 27.16 / 22.02;
+	const double Top = Transform.GetLocation().Z + Source->GetBoundingBox().Max.Z * GameHeightPerMesh * Cut * Transform.GetScale3D().Z;
+	for (int32 i = 0; i < C->GetNumMaterials(); ++i)
+	{
+		if (UMaterialInstanceDynamic* Instance = Cast<UMaterialInstanceDynamic>(C->GetMaterial(i)))
+		{
+			Instance->SetScalarParameterValue(TEXT("CutTop"), float(Top));
 		}
 	}
 }
@@ -1101,9 +1172,9 @@ void ABW1World::SaveCompare(int32 Width, int32 Height, const TArray<FColor>& Ren
 	{
 		const FBW1EntityRaw& E = CompareEntities[i];
 		const UStaticMesh* Mesh = Meshes.IsValidIndex(E.Mesh) ? Meshes[E.Mesh].Get() : nullptr;
-		Info += FString::Printf(TEXT("%s\n    { \"mesh\": %d, \"asset\": \"%s\", \"type\": %u, \"id\": %u, \"flags\": %u, \"sink\": %.3f, \"origin\": [%.1f, %.1f, %.1f], ")
+		Info += FString::Printf(TEXT("%s\n    { \"mesh\": %d, \"asset\": \"%s\", \"type\": %u, \"id\": %u, \"flags\": %u, \"sink\": %.3f, \"cut\": %.3f, \"origin\": [%.1f, %.1f, %.1f], ")
 			TEXT("\"axes\": [%.5f, %.5f, %.5f, %.5f, %.5f, %.5f, %.5f, %.5f, %.5f] }"),
-			i ? TEXT(",") : TEXT(""), E.Mesh, Mesh ? *Mesh->GetName() : TEXT(""), E.ObjectType, E.Id, E.Flags, E.Sink,
+			i ? TEXT(",") : TEXT(""), E.Mesh, Mesh ? *Mesh->GetName() : TEXT(""), E.ObjectType, E.Id, E.Flags, E.Sink, E.Cut,
 			E.Origin[0], E.Origin[1], E.Origin[2], E.AxisX[0], E.AxisX[1], E.AxisX[2], E.AxisY[0], E.AxisY[1], E.AxisY[2],
 			E.AxisZ[0], E.AxisZ[1], E.AxisZ[2]);
 	}
@@ -1203,6 +1274,8 @@ bool ABW1World::LoadReplay(const FString& Dir)
 		// Poses are not recorded: draw animated objects as they stand.
 		E.Flags &= ~2u;
 		J->TryGetNumberField(TEXT("sink"), E.Sink);
+		E.Cut = 1.f;
+		J->TryGetNumberField(TEXT("cut"), E.Cut);
 		Numbers(J, TEXT("origin"), E.Origin, 3);
 		// Older comparisons recorded no orientation.
 		float Axes[9] = { 1, 0, 0, 0, 1, 0, 0, 0, 1 };

@@ -27,6 +27,8 @@ extern "C"
 		float AxisY[3];
 		float AxisZ[3];
 		float Origin[3];
+		/** How much of its height is drawn, from the bottom of its mesh up (1: all). */
+		float Cut;
 	};
 
 	/** A vertex of the player's hand, posed, in world space. */
