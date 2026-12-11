@@ -14,6 +14,8 @@
 #endif
 #include "Components/InstancedStaticMeshComponent.h"
 #include "EngineUtils.h"
+#include "LandscapeProxy.h"
+#include "EngineUtils.h"
 #include "Dom/JsonObject.h"
 #include "Serialization/JsonReader.h"
 #include "Serialization/JsonSerializer.h"
@@ -493,6 +495,7 @@ void ABW1World::ApplyEntities(TConstArrayView<FBW1EntityRaw> Entities)
 {
 	ApplyEffects(Entities);
 	TMap<int32, TArray<FTransform>> ByMesh;
+	TSet<uint32> Forested;
 	for (const FBW1EntityRaw& E : Entities)
 	{
 		const FMatrix M(
@@ -507,7 +510,23 @@ void ABW1World::ApplyEntities(TConstArrayView<FBW1EntityRaw> Entities)
 			const double Height = Meshes[E.Mesh]->GetBoundingBox().Max.Z * Transform.GetScale3D().Z;
 			Transform.AddToTranslation(FVector(0.0, 0.0, E.Sink * Height));
 		}
+		if (const FBW1Forest* Forest = Forests.Find(E.Mesh))
+		{
+			Forested.Add(E.Id);
+			for (const TPair<int32, FTransform>& Tree : Plant(E, Transform, *Forest).Trees)
+			{
+				ByMesh.FindOrAdd(Tree.Key).Add(Tree.Value);
+			}
+			continue;
+		}
 		ByMesh.FindOrAdd(E.Mesh >= 0 && (E.Flags & 1) ? E.Mesh | MorphKey : E.Mesh).Add(Transform);
+	}
+	for (auto It = Planted.CreateIterator(); It; ++It)
+	{
+		if (!Forested.Contains(It.Key()))
+		{
+			It.RemoveCurrent();
+		}
 	}
 	for (auto& [MeshIndex, Component] : MeshComponents)
 	{
@@ -533,6 +552,49 @@ void ABW1World::ApplyEntities(TConstArrayView<FBW1EntityRaw> Entities)
 			C->AddInstances(Transforms, /*bShouldReturnIndices=*/false, /*bWorldSpace=*/true);
 		}
 	}
+}
+
+const ABW1World::FPlantedForest& ABW1World::Plant(const FBW1EntityRaw& Entity, const FTransform& Transform, const FBW1Forest& Forest)
+{
+	FPlantedForest& Stood = Planted.FindOrAdd(Entity.Id);
+	if (Stood.bGrounded && Stood.Forest.Equals(Transform))
+	{
+		return Stood;
+	}
+	Stood.Forest = Transform;
+	Stood.Trees.Reset(Forest.Trees.Num());
+	Stood.bGrounded = true;
+	auto Ground = [this](const FVector& At)
+	{
+		TOptional<float> Height;
+		for (TActorIterator<ALandscapeProxy> Land(GetWorld()); Land && !Height; ++Land)
+		{
+			Height = Land->GetHeightAtLocation(At);
+		}
+		return Height;
+	};
+	const FVector Scale = Transform.GetScale3D();
+	const double Yaw = Transform.Rotator().Yaw;
+	for (const FBW1ForestTree& Tree : Forest.Trees)
+	{
+		// The game lays a forest over the land; its trees each stand on it. Until
+		// the land can be asked they stand level with the forest, and are asked again.
+		FVector At = Transform.TransformPosition(FVector(Tree.At.X, Tree.At.Y, 0.0));
+		const double Step = 200.0;
+		const TOptional<float> Here = Ground(At), East = Ground(At + FVector(Step, 0.0, 0.0)), North = Ground(At + FVector(0.0, Step, 0.0));
+		if (Here && East && North)
+		{
+			// Nothing grows on a rock face, though the game's canopy covers it.
+			if (FVector2D(*East - *Here, *North - *Here).Size() > Step * FMath::Tan(FMath::DegreesToRadians(ForestSteepest)))
+			{
+				continue;
+			}
+			At.Z = *Here;
+		}
+		Stood.bGrounded &= Here.IsSet();
+		Stood.Trees.Emplace(Tree.Mesh, FTransform(FRotator(0.0, Yaw + Tree.Turn, 0.0), At, FVector(Tree.Scale * 0.5 * (Scale.X + Scale.Y))));
+	}
+	return Stood;
 }
 
 void ABW1World::ForwardMouse()

@@ -17,6 +17,36 @@ class UStaticMesh;
 class UTexture2D;
 class UCanvas;
 
+/** One tree of a forest, where it stands in the forest mesh's own space. */
+USTRUCT()
+struct FBW1ForestTree
+{
+	GENERATED_BODY()
+
+	/** Index of the tree's mesh. */
+	UPROPERTY()
+	int32 Mesh = 0;
+
+	UPROPERTY()
+	FVector2f At = FVector2f::ZeroVector;
+
+	/** About its trunk, in degrees. */
+	UPROPERTY()
+	float Turn = 0.f;
+
+	UPROPERTY()
+	float Scale = 1.f;
+};
+
+USTRUCT()
+struct FBW1Forest
+{
+	GENERATED_BODY()
+
+	UPROPERTY()
+	TArray<FBW1ForestTree> Trees;
+};
+
 UCLASS(Config = Game)
 class BW1_API ABW1World : public AActor
 {
@@ -36,6 +66,18 @@ public:
 	/** Imported mesh for each index of AllMeshes.g3d (filled by the BW1Import commandlet). */
 	UPROPERTY(EditAnywhere, Category = "Black & White")
 	TArray<TObjectPtr<UStaticMesh>> Meshes;
+
+	/**
+	 * The trees that stand for each forest mesh, by its index (planted by the
+	 * BW1Import commandlet). The game draws a forest as sheets of canopy; with
+	 * trees to draw instead, the sheets are left out.
+	 */
+	UPROPERTY(VisibleAnywhere, Category = "Black & White")
+	TMap<int32, FBW1Forest> Forests;
+
+	/** The steepest ground a forest's tree stands on, in degrees: beyond it is a rock face. */
+	UPROPERTY(EditAnywhere, Config, Category = "Black & White")
+	float ForestSteepest = 55.f;
 
 	/** Stand-in for objects whose mesh is not in AllMeshes.g3d (creatures, the hand, …). */
 	UPROPERTY(EditAnywhere, Category = "Black & White")
@@ -150,6 +192,21 @@ private:
 	void UpdateOriginalTexture();
 	UInstancedStaticMeshComponent* ComponentFor(int32 Key);
 	void DrapeOverTerrain(UInstancedStaticMeshComponent* Component);
+
+	/** A forest's trees where they stand on the ground. */
+	struct FPlantedForest
+	{
+		/** Where the forest was when its trees were stood up. */
+		FTransform Forest;
+		/** Mesh index and place of each tree that found ground to stand on. */
+		TArray<TPair<int32, FTransform>> Trees;
+		/** The land could be asked for its height. */
+		bool bGrounded = false;
+	};
+	/** Stand a forest's trees on the ground, or recall where they stand. */
+	const FPlantedForest& Plant(const FBW1EntityRaw& Entity, const FTransform& Transform, const FBW1Forest& Forest);
+	/** By entity id. */
+	TMap<uint32, FPlantedForest> Planted;
 
 	TUniquePtr<FBW1Bridge> Bridge;
 	/** The map's sky, which shows the game's time of day. */

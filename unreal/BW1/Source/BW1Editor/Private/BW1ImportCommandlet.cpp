@@ -2296,6 +2296,68 @@ return float4(Light * Tint, 1 - Through);
 		return Tufts;
 	}
 
+	/** How tall the game's broadleaf trees are, which a forest is planted with. */
+	const float ForestTreeHeight = 1270.f;
+
+	/**
+	 * The game draws a forest as a few sheets of canopy, one over the other, laid
+	 * over the ground. Seen as more than a distant smudge they are sheets. So trees
+	 * are planted under them instead: one for every few paces, as tall as the
+	 * canopy is there, which makes them small at the forest's edge.
+	 */
+	FBW1Forest PlantForest(const TArray<FTreeTriangle>& Canopy, TConstArrayView<int32> Kinds, int32 Seed)
+	{
+		FBW1Forest Forest;
+		FBox2f Bounds(ForceInit);
+		for (const FTreeTriangle& T : Canopy)
+		{
+			for (const FVector3f& P : T.Position)
+			{
+				Bounds += FVector2f(P.X, P.Y);
+			}
+		}
+		// How high the canopy is over a point of the ground: nothing outside the forest.
+		auto Height = [&Canopy](FVector2f At)
+		{
+			float Highest = 0.f;
+			for (const FTreeTriangle& T : Canopy)
+			{
+				const FVector2f A(T.Position[0].X, T.Position[0].Y), B(T.Position[1].X, T.Position[1].Y), C(T.Position[2].X, T.Position[2].Y);
+				const float Area = (B - A) ^ (C - A);
+				if (FMath::Abs(Area) < 1.f)
+				{
+					continue;
+				}
+				const float U = ((B - At) ^ (C - At)) / Area, V = ((C - At) ^ (A - At)) / Area, W = 1.f - U - V;
+				if (U >= 0.f && V >= 0.f && W >= 0.f)
+				{
+					Highest = FMath::Max(Highest, T.Position[0].Z * U + T.Position[1].Z * V + T.Position[2].Z * W);
+				}
+			}
+			return Highest;
+		};
+		FRandomStream Random(Seed);
+		const float Pace = 700.f;
+		for (float Y = Bounds.Min.Y; Y < Bounds.Max.Y; Y += Pace)
+		{
+			for (float X = Bounds.Min.X; X < Bounds.Max.X; X += Pace)
+			{
+				const FVector2f At(X + Random.FRandRange(0.1f, 0.9f) * Pace, Y + Random.FRandRange(0.1f, 0.9f) * Pace);
+				const float Tall = Height(At) * Random.FRandRange(0.85f, 1.15f);
+				if (Tall < 0.3f * ForestTreeHeight)
+				{
+					continue;
+				}
+				FBW1ForestTree& Tree = Forest.Trees.AddDefaulted_GetRef();
+				Tree.Mesh = Kinds[Random.RandHelper(Kinds.Num())];
+				Tree.At = At;
+				Tree.Turn = Random.FRandRange(0.f, 360.f);
+				Tree.Scale = FMath::Min(Tall / ForestTreeHeight, 1.3f);
+			}
+		}
+		return Forest;
+	}
+
 	struct FMaterialKey
 	{
 		FString Texture;
@@ -2715,6 +2777,41 @@ int32 UBW1ImportCommandlet::Main(const FString& Params)
 		}
 	}
 
+	// Forests: planted from the canopy meshes, which are read again for it so that
+	// -SkipMeshes plants them too. Mostly oak, of both kinds.
+	TMap<int32, FBW1Forest> Forests;
+	{
+		const TSharedPtr<FJsonValue> MeshIndex = LoadJson(ExportDir / TEXT("meshes/meshes.json"));
+		if (!MeshIndex)
+		{
+			return 1;
+		}
+		const TArray<TSharedPtr<FJsonValue>>& Entries = MeshIndex->AsArray();
+		TArray<int32> Kinds;
+		for (const TCHAR* Kind : { TEXT("T_OAK"), TEXT("T_OAK"), TEXT("T_OAK_A"), TEXT("T_BEECH"), TEXT("T_BIRCH") })
+		{
+			for (const TSharedPtr<FJsonValue>& V : Entries)
+			{
+				if (V->AsObject()->GetStringField(TEXT("name")) == Kind)
+				{
+					Kinds.Add(int32(V->AsObject()->GetNumberField(TEXT("index"))));
+				}
+			}
+		}
+		for (const TSharedPtr<FJsonValue>& V : Entries)
+		{
+			const TSharedPtr<FJsonObject> Entry = V->AsObject();
+			TArray<FMeshSection> Sections;
+			if (Kinds.Num() > 0 && Entry->GetStringField(TEXT("name")).StartsWith(TEXT("F_FOREST"))
+				&& LoadMeshSections(ExportDir / TEXT("meshes") / Entry->GetStringField(TEXT("file")), Sections))
+			{
+				const int32 Index = int32(Entry->GetNumberField(TEXT("index")));
+				const FBW1Forest& Forest = Forests.Add(Index, PlantForest(TrianglesOf(Sections), Kinds, Index));
+				UE_LOG(LogBW1Import, Display, TEXT("Forest %s: %d trees"), *Entry->GetStringField(TEXT("name")), Forest.Trees.Num());
+			}
+		}
+	}
+
 	const TArray<UMaterial*> Draped = {
 		MakeObjectMaterial(TEXT("M_ObjectDraped"), EObjectBlend::Opaque, &Heights),
 		MakeObjectMaterial(TEXT("M_ObjectMaskedDraped"), EObjectBlend::Masked, &Heights),
@@ -2794,6 +2891,7 @@ int32 UBW1ImportCommandlet::Main(const FString& Params)
 	{
 		Mirror->Meshes.Add(M);
 	}
+	Mirror->Forests = Forests;
 	Mirror->FallbackMesh = LoadObject<UStaticMesh>(nullptr, TEXT("/Engine/BasicShapes/Sphere.Sphere"));
 
 	const FString MapPath = FString::Printf(TEXT("/Game/Maps/BW1_%s"), *LandName.Replace(TEXT("land"), TEXT("Land")));

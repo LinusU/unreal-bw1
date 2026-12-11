@@ -110,9 +110,10 @@ renderer keeps where things are and replaces how they look.
   again. Normal maps are green-up, as OpenGL has them.
 
 `BW1Import -SkipMeshes` builds the map again with the meshes of an earlier
-import. `-TerrainOnly` writes only the terrain material and what it scatters, and
-keeps the ground textures already imported: a minute, to try a change to the
-shader. `-Terrain=<dir>` reads the ground materials from elsewhere.
+import, and plants the forests again. `-TerrainOnly` writes only the terrain
+material and what it scatters, and keeps the ground textures already imported: a
+minute, to try a change to the shader. `-Terrain=<dir>` reads the ground materials
+from elsewhere.
 
 ## Trees
 
@@ -140,6 +141,11 @@ changes how they are lit and filled out.
   above. They give the crown a surface that is in front of the cards from
   wherever it is seen. Conifers, palms and hedges keep to their cards, whose
   tiers and fronds tufts would blur.
+- A forest is, in the game, a few sheets of canopy laid over the hill. The import
+  plants trees under them instead, one for every few paces and as tall as the
+  canopy is there, and the renderer stands each on the ground where the game puts
+  the forest. None stand on ground steeper than `ForestSteepest` degrees
+  (`[/Script/BW1.BW1World]` in `DefaultGame.ini`), where the terrain is bare rock.
 
 The game's tree textures are 256² for a whole atlas of trees. The import uses a
 texture in `local/export/meshes/hd/` in place of the one of the same name next to
