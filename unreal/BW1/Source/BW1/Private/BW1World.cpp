@@ -1028,7 +1028,11 @@ void ABW1World::ApplyApart(uint32 Id, int32 Mesh, const FTransform& Transform, f
 			Instance->SetScalarParameterValue(TEXT("CutTop"), Cut < 1.f ? float(Top) : 1e7f);
 			if (Colour.A > 0.f)
 			{
-				Instance->SetVectorParameterValue(TEXT("Tint"), FLinearColor::FromSRGBColor(Colour.ToFColor(false)));
+				// The game's colour suits the face the eye is on; an eyeball is paler. Sunk in
+				// the head, they are shadowed black, so they glow a little of their own.
+				FLinearColor Skin = FLinearColor::FromSRGBColor(Colour.ToFColor(false));
+				Instance->SetVectorParameterValue(TEXT("Tint"), bBall ? FMath::Lerp(Skin, FLinearColor(0.8f, 0.76f, 0.7f), 0.7f) : Skin);
+				Instance->SetScalarParameterValue(TEXT("Glow"), 0.45f);
 			}
 		}
 	}

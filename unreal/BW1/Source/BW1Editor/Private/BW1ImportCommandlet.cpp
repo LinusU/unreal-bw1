@@ -343,6 +343,14 @@ namespace BW1Import
 		auto* Rough = Expr<UMaterialExpressionConstant>(M, -350, 300);
 		Rough->R = 0.85f;
 		UMaterialEditingLibrary::ConnectMaterialProperty(Rough, TEXT(""), MP_Roughness);
+		// A little light of its own, for what sits in a shadow it should not (an eyeball in a head).
+		auto* Glow = Expr<UMaterialExpressionScalarParameter>(M, -700, 400);
+		Glow->ParameterName = TEXT("Glow");
+		Glow->DefaultValue = 0.f;
+		auto* Shine = Expr<UMaterialExpressionMultiply>(M, -350, 400);
+		Shine->A.Connect(0, Mul);
+		Shine->B.Connect(0, Glow);
+		UMaterialEditingLibrary::ConnectMaterialProperty(Shine, TEXT(""), MP_EmissiveColor);
 
 		auto* Top = Expr<UMaterialExpressionScalarParameter>(M, -700, 500);
 		Top->ParameterName = TEXT("CutTop");
