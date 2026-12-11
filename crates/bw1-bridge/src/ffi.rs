@@ -129,6 +129,11 @@ pub struct Bw1Status {
     /// How far straight up from that line of sight the hand is (Unreal
     /// centimetres): a hand that holds something is held up.
     pub hand_lift: f32,
+    /// The game has put the cursor somewhere itself `cursor_sets` times since it was
+    /// seen first (0: never), the last time at `cursor_at` (0 to 1 across and down
+    /// its picture). See [`bw1_cursor_followed`].
+    pub cursor_at: [f32; 2],
+    pub cursor_sets: u64,
 }
 
 /// What the game's camera did in its last frame, once it can be driven (see
@@ -422,6 +427,11 @@ pub unsafe extern "C" fn bw1_poll(h: *mut Handle, out: *mut Bw1Status) -> i32 {
     out.hand_vertex_count = h.hand_vertices.len() as u32;
     out.hand_index_count = h.hand_indices.len() as u32;
     out.hand_topology = snap.hand.as_ref().map_or(0, |hand| hand.mesh_ptr);
+    out.cursor_sets = snap.cursor_set.map_or(0, |c| c.sets);
+    if let Some(c) = &snap.cursor_set {
+        let (w, hgt) = h.runner.shared().screen;
+        out.cursor_at = [c.x as f32 / w.max(1) as f32, c.y as f32 / hgt.max(1) as f32];
+    }
     out.hand_placed = snap.hand_place.is_some() as u32;
     if let Some(p) = &snap.hand_place {
         out.hand_state = p.state;
@@ -679,6 +689,19 @@ pub unsafe extern "C" fn bw1_camera_drive(h: *mut Handle, eye: *const f32, focus
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bw1_camera_release(h: *mut Handle) {
     unsafe { &*h }.runner.send(json!({ "type": "camera" }));
+}
+
+/// Say that the mouse positions sent from now on are of a mouse that has gone where
+/// the game put its cursor the `sets`th time ([`Bw1Status::cursor_sets`]; 0 before
+/// it has put it anywhere). From the first call on, positions sent before the
+/// caller has followed the game's latest move of the cursor do not reach the game,
+/// where they would move the cursor back.
+///
+/// # Safety
+/// `h` from [`bw1_start`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bw1_cursor_followed(h: *mut Handle, sets: u64) {
+    unsafe { &*h }.runner.send(json!({ "type": "cursor_followed", "sets": sets }));
 }
 
 /// `button`: 0 left, 1 right, 2 middle.

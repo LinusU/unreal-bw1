@@ -222,6 +222,14 @@ private:
 	static double HandScale(double Distance);
 	/** Put the hand, and what it holds, under the cursor in the picture as it is shown now. */
 	void PlaceHand(float Alpha);
+	/**
+	 * The game moves its cursor itself at times (back to where the middle button
+	 * went down, when that is let go after turning the camera). On Windows the
+	 * mouse goes on from there: move ours there too.
+	 */
+	void FollowCursor();
+	/** Put the mouse at this place in the game's picture (0 to 1), if it is ours to move. */
+	void MoveCursor(const FVector2D& At);
 	/** Take the animated objects as the game posed them in a new frame, and drop the rest. */
 	void ApplyPosed(TConstArrayView<FBW1PosedRaw> Objects);
 	/** Show the animated objects Alpha of the way to their pose in the game's last frame. */
@@ -347,8 +355,20 @@ private:
 		/** The entity the hand holds (0: none), and where it is about the hand's point if it is not animated. */
 		uint32 Held = 0;
 		TOptional<FTransform> HeldAbout;
+		/**
+		 * While the middle button turns the camera the game's hand stays where the
+		 * button went down, whatever the mouse does, and when it is let go the game
+		 * puts its cursor back there (see FollowCursor): where that is, and since when.
+		 */
+		TOptional<FVector2D> Pinned;
+		double PinnedAt = 0.0;
 	};
 	FHandPlace HandPlace;
+	/** The last move of the game's own of its cursor that ours has followed, once it follows them. */
+	TOptional<uint64> CursorSetsFollowed;
+	/** Where we put the mouse because the game was about to put its cursor there, and when. */
+	TOptional<FVector2D> CursorForeseen;
+	double CursorForeseenAt = 0.0;
 
 	bool bCameraBench = false;
 	/** When the bench began, its step, the cursor it holds, and what it has seen. */
@@ -357,6 +377,8 @@ private:
 	bool bBenchHand = false;
 	/** How many of its pictures of the hand the bench has asked for. */
 	int32 BenchPictures = 0;
+	/** The game put the cursor back where the bench's sweep began, during the sweep that began then. */
+	double BenchCursorBack = -1.0;
 	/** The hand's point as the bench saw it shown, between which of the game's frames, and of which. */
 	FVector BenchHandFrom = FVector::ZeroVector;
 	FVector BenchHandTo = FVector::ZeroVector;

@@ -61,6 +61,23 @@ pub struct Session {
     pub drive: Option<crate::camera::Drive>,
     /// What the last such stop found and did.
     pub link: crate::camera::Link,
+    /// How many times Drydock says the game has put the cursor somewhere itself.
+    cursor_sets: Option<u64>,
+    /// The last time it did so since the session opened.
+    pub cursor_set: Option<CursorSet>,
+    /// The last of those that whoever sends the mouse says it has followed, once it
+    /// has said so at all (see `runner`).
+    pub cursor_followed: Option<u64>,
+}
+
+/// The game put the cursor somewhere itself (`LHMouse::SetPosition`, as it does when
+/// the middle button is let go after turning the camera): the `sets`th time, to `x`,
+/// `y` of the game's screen. On Windows the mouse goes on from there.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct CursorSet {
+    pub sets: u64,
+    pub x: i32,
+    pub y: i32,
 }
 
 impl Session {
@@ -103,6 +120,9 @@ impl Session {
             hooked: false,
             drive: None,
             link: Default::default(),
+            cursor_sets: None,
+            cursor_set: None,
+            cursor_followed: None,
         })
     }
 
@@ -121,11 +141,13 @@ impl Session {
     /// presented frame. Returns whether a frame was presented.
     pub fn advance(&mut self, seconds: f64) -> Result<bool> {
         let mut r = self.dd.call("run", json!({ "seconds": seconds, "until_present": true }))?;
+        self.note_cursor(&r);
         // The game is about to set its camera: see to that, and carry on.
         while r["stop"]["Breakpoint"]["addr"].as_u64() == Some(crate::camera::HOOK as u64) {
             let frame = r["frames_presented"].as_u64().unwrap_or(self.frames) + 1;
             self.link = crate::camera::stopped(&mut self.dd, self.drive, &self.link, frame)?;
             r = self.dd.call("run", json!({ "seconds": seconds, "until_present": true }))?;
+            self.note_cursor(&r);
         }
         self.virtual_s = r["virtual_s"].as_f64().unwrap_or(self.virtual_s);
         let frames = r["frames_presented"].as_u64().unwrap_or(self.frames);
@@ -150,6 +172,17 @@ impl Session {
         Ok(presented)
     }
 
+    /// Take from a `run`'s result whether the game has moved the cursor itself. No
+    /// input reaches the game during a run, so the cursor is then where it put it.
+    fn note_cursor(&mut self, r: &Value) {
+        let c = &r["cursor"];
+        let (Some(sets), Some(x), Some(y)) = (c["sets"].as_u64(), c["x"].as_i64(), c["y"].as_i64()) else { return };
+        if self.cursor_sets.is_some_and(|before| before != sets) {
+            self.cursor_set = Some(CursorSet { sets, x: x as i32, y: y as i32 });
+        }
+        self.cursor_sets = Some(sets);
+    }
+
     /// Read the camera and visible objects. Call right after a presented frame,
     /// when the game's draw list is complete.
     pub fn snapshot(&mut self) -> Result<Snapshot> {
@@ -171,6 +204,7 @@ impl Session {
         let wide = self.hooked && self.link.frame == self.frames;
         (snap.entities, snap.posed) = self.reader.entities(&mut self.dd, wide.then_some(&snap.camera))?;
         snap.link = self.hooked.then_some(self.link);
+        snap.cursor_set = self.cursor_set;
         snap.mists = Reader::mists(&mut self.dd)?;
         snap.hand = self.reader.hand(&mut self.dd)?;
         if snap.hand.is_some() {

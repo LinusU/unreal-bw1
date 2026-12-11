@@ -351,6 +351,10 @@ void ABW1World::Tick(float DeltaSeconds)
 			{
 				TickNativeCamera(DeltaSeconds, Alpha);
 			}
+			if (Bridge && Status.InGame)
+			{
+				FollowCursor();
+			}
 			// Once the camera is as it will be drawn.
 			PlaceHand(Alpha);
 		}
@@ -673,6 +677,60 @@ void ABW1World::PoseHand(float Alpha)
 	Hand.Pose(Alpha);
 }
 
+void ABW1World::FollowCursor()
+{
+	if (!CursorSetsFollowed)
+	{
+		// Whatever it did before we came, the mouse is ours from here.
+		CursorSetsFollowed = Status.CursorSets;
+		Bridge->CursorFollowed(Status.CursorSets);
+		return;
+	}
+	if (Status.CursorSets == *CursorSetsFollowed)
+	{
+		return;
+	}
+	const FVector2D At(Status.CursorAt[0], Status.CursorAt[1]);
+	UE_LOG(LogBW1, Verbose, TEXT("The game put its cursor at %.3f, %.3f"), At.X, At.Y);
+	// Where we put ours already, when the middle button was let go: it has moved on
+	// from there since, and what it sent the game meanwhile did not get there.
+	if (CursorForeseen && FPlatformTime::Seconds() < CursorForeseenAt + 1.0 && At.Equals(*CursorForeseen, 0.004))
+	{
+		LastMouse = FVector2D(-1.0, -1.0);
+	}
+	else
+	{
+		MoveCursor(At);
+	}
+	CursorForeseen.Reset();
+	CursorSetsFollowed = Status.CursorSets;
+	Bridge->CursorFollowed(Status.CursorSets);
+}
+
+void ABW1World::MoveCursor(const FVector2D& At)
+{
+	UGameViewportClient* VC = GetWorld()->GetGameViewport();
+	if (BenchCursor)
+	{
+		BenchCursorBack = FPlatformTime::Seconds() - BenchStart;
+		BenchCursor = At;
+	}
+	// Only a mouse that is ours to move: over the picture, in a window in front.
+	else if (VC && VC->Viewport && VC->Viewport->HasFocus() && GameCursor())
+	{
+		const FBox2D Rect = GameRect(VC->Viewport->GetSizeXY());
+		const FVector2D Pixel = Rect.Min + At * Rect.GetSize();
+		VC->Viewport->SetMouse(FMath::RoundToInt32(Pixel.X), FMath::RoundToInt32(Pixel.Y));
+	}
+	else
+	{
+		return;
+	}
+	HandPlace.Cursor = At;
+	// The game has it there already: nothing to tell it until the mouse moves on.
+	LastMouse = At;
+}
+
 TOptional<FTransform> ABW1World::HandAnchor() const
 {
 	if (!Status.HandPlaced || Status.HandVertexCount == 0)
@@ -706,8 +764,18 @@ void ABW1World::PlaceHand(float Alpha)
 		Hud.SetHandShift(FVector2D::ZeroVector);
 		return;
 	}
+	// The game's hand has moved with its mouse though the middle button is down, in
+	// a frame from well after it went down: nothing holds it.
+	if (HandPlace.Pinned && CameraBlendStart > HandPlace.PinnedAt + 0.25 && !HandPlace.Mouse.Equals(*HandPlace.Pinned, 0.004))
+	{
+		HandPlace.Pinned.Reset();
+	}
+	if (HandPlace.Pinned)
+	{
+		HandPlace.Cursor = *HandPlace.Pinned;
+	}
 	// Where the mouse was last over the picture: the game's stays there too.
-	if (const TOptional<FVector2D> Cursor = GameCursor())
+	else if (const TOptional<FVector2D> Cursor = GameCursor())
 	{
 		HandPlace.Cursor = *Cursor;
 	}
@@ -1088,7 +1156,13 @@ void ABW1World::TickCameraBench(bool bRecord)
 				Across = FMath::Clamp((T - Sweep[0]) / 0.5, 0.0, 1.0);
 			}
 		}
-		BenchCursor = FVector2D(0.5 + 0.125 * Across, 0.55);
+		// The game put the cursor back where a sweep began: it stays there until the next one.
+		bool bBack = false;
+		for (const double* Sweep : Sweeps)
+		{
+			bBack |= BenchCursorBack >= Sweep[0] && BenchCursorBack < Sweep[1] && T < Sweep[1];
+		}
+		BenchCursor = FVector2D(0.5 + 0.125 * (bBack ? 0.0 : Across), 0.55);
 		BenchEvent.Reset();
 		if (T >= 13.0 && !bBenchHand)
 		{
@@ -1386,6 +1460,26 @@ bool ABW1World::HandleKey(const FKey& Key, EInputEvent Event)
 		Bridge->MouseButton(Button, bDown);
 		// The game gets everything, as ever; our camera makes of it what it does.
 		NativeCamera.Button(Button, bDown, GameCursor(), bLandUnderHand, FPlatformTime::Seconds());
+		if (Button == 2 && bNativeCamera)
+		{
+			// The hand stays where the middle button went down (see FHandPlace).
+			if (bDown)
+			{
+				HandPlace.Pinned = HandPlace.Cursor;
+				HandPlace.PinnedAt = FPlatformTime::Seconds();
+			}
+			// The game puts its cursor back there now (CameraModeNew3::Update), and
+			// the hand goes on from there. Not to wait for word of that, put ours
+			// there too, and tell the game where it is in any case.
+			else if (HandPlace.Pinned)
+			{
+				CursorForeseen = HandPlace.Pinned;
+				CursorForeseenAt = FPlatformTime::Seconds();
+				MoveCursor(*HandPlace.Pinned);
+				LastMouse = FVector2D(-1.0, -1.0);
+				HandPlace.Pinned.Reset();
+			}
+		}
 		return true;
 	}
 	if (Key == EKeys::MouseScrollUp || Key == EKeys::MouseScrollDown)

@@ -51,6 +51,7 @@ TUniquePtr<FBW1Bridge> FBW1Bridge::Start(const FString& LibraryPath, const FStri
 	Resolve(B->KeyFn, TEXT("bw1_key"));
 	Resolve(B->CameraDriveFn, TEXT("bw1_camera_drive"));
 	Resolve(B->CameraReleaseFn, TEXT("bw1_camera_release"));
+	Resolve(B->CursorFollowedFn, TEXT("bw1_cursor_followed"));
 	Resolve(B->SetOriginalFn, TEXT("bw1_set_original"));
 	Resolve(B->FrameFn, TEXT("bw1_frame"));
 	Resolve(B->SetHoldFn, TEXT("bw1_set_hold"));
@@ -130,6 +131,7 @@ void FBW1Bridge::CameraDrive(const FVector& Eye, const FVector& Focus, uint32 Sa
 }
 
 void FBW1Bridge::CameraRelease() { CameraReleaseFn(Handle); }
+void FBW1Bridge::CursorFollowed(uint64 Sets) { CursorFollowedFn(Handle, Sets); }
 
 uint32 BW1VirtualKeyFor(const FKey& Key)
 {

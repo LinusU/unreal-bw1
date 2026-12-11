@@ -293,6 +293,8 @@ pub struct Snapshot {
     /// The camera as the game's own camera code wanted it and as it was driven from
     /// outside, while that is on (see [`crate::camera`]).
     pub link: Option<crate::camera::Link>,
+    /// The last time the game put the cursor somewhere itself, if it has.
+    pub cursor_set: Option<crate::session::CursorSet>,
 }
 
 /// State that only needs reading once per loaded level.

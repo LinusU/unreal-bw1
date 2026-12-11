@@ -316,6 +316,16 @@ draw, and the game is told where it is:
   it holds goes with it, and so do the words the game writes by it. A hand that is
   somewhere for another reason (an animation, a script) is drawn where the game
   has it. This does not depend on whose camera it is.
+- The game moves its cursor itself at times. While the middle button turns the
+  camera its hand stays where the button went down, and when the button is let go
+  the game puts the cursor back there (`LHMouse::SetPosition`, from
+  `CameraModeNew3::Update`). Ours does the same: the hand stays, and the mouse is
+  put back at once. Drydock counts the game's `SetCursorPos` calls and gives the
+  count and the cursor with every `run`. When the game moves its cursor for
+  another reason, Unreal moves the mouse there when it hears of it, and the
+  bridge leaves out the mouse positions sent before Unreal knew, which would move
+  the game's cursor back. The mouse follows the game's cursor in this way without
+  `-BW1NativeCamera` as well.
 - The game lists the objects in its own view, which is a frame or two behind ours.
   With the camera here the bridge takes the objects of every square of the map
   within the game's draw distance that is in or near the view, or close by in any
@@ -340,6 +350,7 @@ move (the hand's rows are from a checkpoint in a village):
 | the land under the cursor in a drag | 16 m off, 26 m at worst | 0 m |
 | the hand off a moving cursor, or one the camera moves under | 6 px, 100 px at worst | 0 px |
 | the hand at rest, against the game's own | | 0.02 px, and 1 cm anywhere on it |
+| the mouse back where the middle button went down, after it is let go | | the next frame drawn |
 
 ## Tools
 

@@ -218,6 +218,11 @@ fn run(
 /// the camera its sender showed it under. While the camera is driven, a button going
 /// down or up ends the frame's input, so the game makes of a click what the player
 /// saw when clicking, not what came after.
+///
+/// When the game puts the cursor somewhere itself, the mouse positions that follow
+/// are of a mouse that does not know yet, and would put it back. A sender that
+/// follows the game's cursor says so (`cursor_followed`, with the last move of the
+/// game's it has made its own): from then on such positions are left out.
 fn next_input(pending: &mut VecDeque<Value>, s: &mut Session) -> Result<Vec<Value>> {
     let mut events = Vec::new();
     while let Some(e) = pending.pop_front() {
@@ -226,6 +231,8 @@ fn next_input(pending: &mut VecDeque<Value>, s: &mut Session) -> Result<Vec<Valu
                 s.hook_camera()?;
                 s.drive = serde_json::from_value(e["drive"].clone()).ok();
             }
+            Some("cursor_followed") => s.cursor_followed = e["sets"].as_u64(),
+            Some("mouse_move") if stale_mouse(s.cursor_set.map(|c| c.sets), s.cursor_followed) => {}
             Some("mouse_button") if s.drive.is_some() => {
                 events.push(e);
                 break;
@@ -236,9 +243,25 @@ fn next_input(pending: &mut VecDeque<Value>, s: &mut Session) -> Result<Vec<Valu
     Ok(events)
 }
 
+/// Whether a mouse position comes from before its sender knew of the game's last
+/// move of the cursor (its `set`th), having `followed` those up to another.
+fn stale_mouse(set: Option<u64>, followed: Option<u64>) -> bool {
+    matches!((set, followed), (Some(set), Some(followed)) if followed < set)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mouse_positions_are_left_out_only_until_the_games_cursor_is_followed() {
+        // The game has not moved the cursor, or nobody follows it.
+        assert!(!stale_mouse(None, Some(0)));
+        assert!(!stale_mouse(Some(3), None));
+        // It moved it a third time, and the sender has followed two.
+        assert!(stale_mouse(Some(3), Some(2)));
+        assert!(!stale_mouse(Some(3), Some(3)));
+    }
 
     use crate::camera::{Drive, Pose};
     use serde_json::json;

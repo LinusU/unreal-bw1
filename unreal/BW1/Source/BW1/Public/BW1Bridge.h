@@ -204,6 +204,13 @@ extern "C"
 		float HandMouse[2];
 		/** How far straight up from that line of sight the hand is: one that holds something is held up. */
 		float HandLift;
+		/**
+		 * The game has put the cursor somewhere itself CursorSets times since it was
+		 * first seen (0: never), the last time at CursorAt (0 to 1 across and down
+		 * its picture). See FBW1Bridge::CursorFollowed.
+		 */
+		float CursorAt[2];
+		uint64 CursorSets;
 	};
 }
 
@@ -251,6 +258,14 @@ public:
 	void CameraDrive(const FVector& Eye, const FVector& Focus, uint32 Sample);
 	/** Leave the game's camera to the game again. */
 	void CameraRelease();
+	/**
+	 * Say that the mouse positions sent from now on are of a mouse that has gone
+	 * where the game put its cursor the Sets-th time (FBW1StatusRaw::CursorSets; 0
+	 * before it has put it anywhere). From the first call on, positions sent before
+	 * we have followed the game's latest move do not reach the game, where they
+	 * would move its cursor back.
+	 */
+	void CursorFollowed(uint64 Sets);
 
 	/** Capture the game's own frames (needed only while they are shown). */
 	void SetOriginal(bool bOn);
@@ -287,6 +302,7 @@ private:
 	void (*KeyFn)(void*, uint32, int32) = nullptr;
 	void (*CameraDriveFn)(void*, const float*, const float*, uint32) = nullptr;
 	void (*CameraReleaseFn)(void*) = nullptr;
+	void (*CursorFollowedFn)(void*, uint64) = nullptr;
 	void (*SetOriginalFn)(void*, int32) = nullptr;
 	const uint8* (*FrameFn)(void*, uint32*, uint32*, uint64*) = nullptr;
 	void (*SetHoldFn)(void*, int32) = nullptr;
