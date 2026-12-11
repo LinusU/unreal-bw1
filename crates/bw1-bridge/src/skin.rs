@@ -4,7 +4,7 @@
 use bw1_formats::l3d;
 
 /// More bones than any mesh of the game has.
-const MAX_BONES: usize = 64;
+const MAX_BONES: usize = 256;
 
 /// A boned mesh as the game poses it this frame, in world space.
 #[derive(Clone, Debug, serde::Serialize)]

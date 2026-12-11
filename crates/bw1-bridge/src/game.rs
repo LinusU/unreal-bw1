@@ -39,6 +39,11 @@ const SPECIAL_NODE_OWNER: usize = 0x18;
 const GAME_WHALES: u32 = 0x0020_5CD4;
 /// The god's hand of the intro, while it is shown (an animated 3D object).
 const INTRO_HAND: u32 = 0x00D1_9C98;
+/// The advisors' host: `{ _, good, evil, good shown, evil shown }`, each advisor's
+/// skinned 3D object at `0x1C`.
+const ADVISORS: u32 = 0x00EC_80F0;
+const ADVISORS_SIZE: usize = 0x14;
+const ADVISOR_3D: u32 = 0x1C;
 /// More than any of these lists hold.
 const LIST_MAX: usize = 64;
 const VISUAL_TIME: u32 = 0x00BF_3380;
@@ -237,6 +242,8 @@ pub struct Reader {
     /// The hand's mesh in its bones' spaces.
     hand: Option<crate::skin::Skin>,
     animator: crate::anim::Animator,
+    /// The good and evil advisors' meshes in their bones' spaces.
+    advisor_skins: [Option<crate::skin::Skin>; 2],
 }
 
 impl Reader {
@@ -480,7 +487,34 @@ impl Reader {
             }
             out.push(Entity { id: o, serial: obj_mem.u32(o + OBJ_SERIAL as u32).unwrap_or(0), mesh, mesh_ptr, matrix, object_type, morph, sink, posed: is_posed });
         }
+        self.advisors(dd, &mut posed)?;
         Ok((out, posed))
+    }
+
+    /// The good and evil advisors, while they are on screen.
+    fn advisors(&mut self, dd: &mut Drydock, posed: &mut Vec<crate::skin::Posed>) -> Result<()> {
+        let host = dd.read_u32(ADVISORS)?;
+        if host == 0 {
+            return Ok(());
+        }
+        let h = words(&dd.read(host, ADVISORS_SIZE)?);
+        for (k, (advisor, state)) in [(h[1], h[3]), (h[2], h[4])].into_iter().enumerate() {
+            if advisor == 0 || state == 0 {
+                continue;
+            }
+            let complex = dd.read_u32(advisor + ADVISOR_3D)?;
+            let mut skin = self.advisor_skins[k].take();
+            let p = crate::hand::pose_complex(dd, complex, &mut skin, |dd, ptr| match self.mesh_index.get(&ptr) {
+                Some(&m) => m,
+                None => self.identify(dd, ptr),
+            })?;
+            self.advisor_skins[k] = skin;
+            if let Some(mut p) = p {
+                p.id = complex;
+                posed.push(p);
+            }
+        }
+        Ok(())
     }
 
     /// The player's hand, posed as the game draws it now.
@@ -583,6 +617,7 @@ impl Reader {
     pub fn reset(&mut self) {
         self.mesh_index.clear();
         self.hand = None;
+        self.advisor_skins = Default::default();
         self.animator.reset();
     }
 }

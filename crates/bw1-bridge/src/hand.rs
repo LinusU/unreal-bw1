@@ -108,7 +108,17 @@ pub fn read(dd: &mut Drydock, skin: &mut Option<Skin>, identify: impl FnOnce(&mu
     if !shown || dd.read(NO_HAND, 1)?[0] != 0 {
         return Ok(None);
     }
-    let complex = word(HAND_COMPLEX);
+    pose_complex(dd, word(HAND_COMPLEX), skin, identify)
+}
+
+/// A skinned `LH3DComplexObject` (the hand, the advisors) as it is drawn now: its
+/// bones are already in world space. `skin` is kept for the next frame.
+pub fn pose_complex(
+    dd: &mut Drydock,
+    complex: u32,
+    skin: &mut Option<Skin>,
+    identify: impl FnOnce(&mut Drydock, u32) -> i32,
+) -> Result<Option<Posed>> {
     if complex == 0 {
         return Ok(None);
     }
