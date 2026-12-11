@@ -160,6 +160,18 @@ void ABW1World::BeginPlay()
 	{
 		UE_LOG(LogBW1, Error, TEXT("%s"), *Error);
 	}
+	bNativeCamera = Bridge && FParse::Param(FCommandLine::Get(), TEXT("BW1NativeCamera"));
+	bCameraBench = Bridge && FParse::Param(FCommandLine::Get(), TEXT("BW1CameraBench"));
+	if (bNativeCamera)
+	{
+		NativeCamera.SeaLevel = SeaLevel;
+		NativeCamera.AboveSea = CameraAboveSea;
+		NativeCamera.Ground.Trace = [this](const FVector& From, const FVector& Direction, FVector& OutHit) { return TraceLand(From, Direction, OutHit); };
+		NativeCamera.Ground.Height = [this](double X, double Y) { return LandHeight(X, Y); };
+		// From here on the bridge says what the game's camera does.
+		Bridge->CameraRelease();
+		UE_LOG(LogBW1, Display, TEXT("The player's camera is moved here (-BW1NativeCamera)"));
+	}
 	// Starts on the game's own frames unless -BW1Modern; Tab switches either way.
 	SetShowOriginal(bShowOriginal && !FParse::Param(FCommandLine::Get(), TEXT("BW1Modern")));
 }
@@ -197,6 +209,7 @@ void ABW1World::Tick(float DeltaSeconds)
 		ShapeWindow();
 	}
 
+	TickCameraBench(/*bRecord=*/false);
 	if (Bridge)
 	{
 		TConstArrayView<FBW1EntityRaw> Entities;
@@ -234,6 +247,12 @@ void ABW1World::Tick(float DeltaSeconds)
 			ApplyHand(INDEX_NONE, 0, {}, {});
 			ApplyPosed({});
 			Hud.Clear();
+			NativeCamera.Reset();
+			if (bDrivingCamera)
+			{
+				Bridge->CameraRelease();
+				bDrivingCamera = false;
+			}
 		}
 		else if (Status.Frame != LastFrame)
 		{
@@ -268,6 +287,14 @@ void ABW1World::Tick(float DeltaSeconds)
 			FBW1HudRaw HudState;
 			Bridge->Hud(HudState);
 			Hud.Set(HudState);
+			// The prompt by the hand that says the left button moves the land: the
+			// left mouse button's picture with the four arrows.
+			bLandUnderHand = false;
+			for (uint32 i = 0; i < HudState.PromptCount; ++i)
+			{
+				const FBW1PromptRaw& Prompt = HudState.Prompts[i];
+				bLandUnderHand |= (Prompt.Flags & 0xF02) == 0xF02 && Prompt.Button == 1;
+			}
 			if (Sky)
 			{
 				Sky->SetTime(Status.Sky, /*bAtOnce=*/false);
@@ -306,6 +333,11 @@ void ABW1World::Tick(float DeltaSeconds)
 			ApplyCamera(NextCamera, Alpha);
 			PoseHand(Alpha);
 			PosePosed(Alpha);
+			// A comparison shows the game's frame as the game drew it.
+			if (bNativeCamera && Bridge && Status.InGame && Compare == ECompare::Idle)
+			{
+				TickNativeCamera(DeltaSeconds, Alpha);
+			}
 		}
 		// Bridge may have just been reset above.
 		if (Bridge && bShowOriginal)
@@ -333,6 +365,7 @@ void ABW1World::Tick(float DeltaSeconds)
 	}
 	TickCompare();
 	TickReplay();
+	TickCameraBench(/*bRecord=*/true);
 	ApplyLight();
 
 	// Kept out of comparison screenshots.
@@ -340,8 +373,12 @@ void ABW1World::Tick(float DeltaSeconds)
 	{
 		const FString Text = !Error.IsEmpty()
 			? FString::Printf(TEXT("Black & White bridge: %s"), *Error)
-			: FString::Printf(TEXT("B&W frame %llu  t=%.1fs  speed %.2fx  objects %u  hour %.1f%s"), Status.Frame, Status.VirtualSeconds,
-				Status.Speed, Status.EntityCount, Sky ? Sky->GetTime().Hour : Status.Sky.Hour, Status.InGame ? TEXT("") : TEXT("  (loading)"));
+			: FString::Printf(TEXT("B&W frame %llu  t=%.1fs  speed %.2fx  objects %u  hour %.1f%s%s"), Status.Frame, Status.VirtualSeconds,
+				Status.Speed, Status.EntityCount, Sky ? Sky->GetTime().Hour : Status.Sky.Hour, Status.InGame ? TEXT("") : TEXT("  (loading)"),
+				!bNativeCamera ? TEXT("")
+				: NativeCamera.GetAuthority() == FBW1NativeCamera::EAuthority::Native
+					? *FString::Printf(TEXT("  camera ours (%.0f ms to the game)"), NativeCamera.GetSyncDelay() * 1000.0)
+					: *FString::Printf(TEXT("  camera the game's: %s"), NativeCamera.GetReason()));
 		GEngine->AddOnScreenDebugMessage(int32(GetUniqueID()), 0.f, Error.IsEmpty() ? FColor::White : FColor::Red, Text);
 	}
 }
@@ -844,30 +881,185 @@ const ABW1World::FPlantedForest& ABW1World::Plant(const FBW1EntityRaw& Entity, c
 	return Stood;
 }
 
-void ABW1World::ForwardMouse()
+TOptional<FVector2D> ABW1World::GameCursor() const
 {
-	UGameViewportClient* VC = GetWorld()->GetGameViewport();
-	if (!VC || !VC->Viewport)
+	if (BenchCursor)
 	{
-		return;
+		return BenchCursor;
 	}
+	UGameViewportClient* VC = GetWorld()->GetGameViewport();
 	FVector2D Pos;
-	if (!VC->GetMousePosition(Pos))
+	if (!VC || !VC->Viewport || !VC->GetMousePosition(Pos))
 	{
-		return;
+		return {};
 	}
 	const FIntPoint Size = VC->Viewport->GetSizeXY();
-	if (Size.X <= 0 || Size.Y <= 0 || Pos.Equals(LastMouse, 0.5))
+	if (Size.X <= 0 || Size.Y <= 0)
+	{
+		return {};
+	}
+	const FBox2D Rect = GameRect(Size);
+	const FVector2D At = (Pos - Rect.Min) / Rect.GetSize();
+	return FVector2D(FMath::Clamp(At.X, 0.0, 1.0), FMath::Clamp(At.Y, 0.0, 1.0));
+}
+
+bool ABW1World::TraceLand(const FVector& From, const FVector& Direction, FVector& OutHit) const
+{
+	constexpr double Far = 2e6;
+	FHitResult Hit;
+	if (GetWorld()->LineTraceSingleByChannel(Hit, From, From + Direction * Far, ECC_WorldStatic) && Hit.ImpactPoint.Z >= SeaLevel)
+	{
+		OutHit = Hit.ImpactPoint;
+		return true;
+	}
+	// The sea, where the ray goes into it before it meets any land.
+	if (Direction.Z < -1e-4 && From.Z > SeaLevel)
+	{
+		const double T = (SeaLevel - From.Z) / Direction.Z;
+		OutHit = From + Direction * T;
+		return T < Far;
+	}
+	return false;
+}
+
+double ABW1World::LandHeight(double X, double Y) const
+{
+	FHitResult Hit;
+	const bool bHit = GetWorld()->LineTraceSingleByChannel(Hit, FVector(X, Y, 1e6), FVector(X, Y, -1e5), ECC_WorldStatic);
+	return bHit ? FMath::Max(Hit.ImpactPoint.Z, double(SeaLevel)) : double(SeaLevel);
+}
+
+void ABW1World::TickCameraBench(bool bRecord)
+{
+	if (!bCameraBench || !Bridge || !Status.InGame || LastFrame == 0)
 	{
 		return;
 	}
-	LastMouse = Pos;
-	const FBox2D Rect = GameRect(Size);
-	const FVector2D Extent = Rect.GetSize();
-	Bridge->MouseMove(
-		FMath::Clamp(float((Pos.X - Rect.Min.X) / Extent.X), 0.f, 1.f),
-		FMath::Clamp(float((Pos.Y - Rect.Min.Y) / Extent.Y), 0.f, 1.f),
-		GameAspect);
+	const double Now = FPlatformTime::Seconds();
+	if (BenchStart == 0.0)
+	{
+		// Time for the land to be drawn, and for our camera to take over if it is to.
+		BenchStart = Now + 5.0;
+		BenchCursor = FVector2D(0.5, 0.55);
+	}
+	const double T = Now - BenchStart;
+	if (T < 0.0)
+	{
+		return;
+	}
+	struct FStep
+	{
+		double At;
+		const TCHAR* Name;
+		FKey Key;
+		bool bDown;
+	};
+	static const FStep Steps[] = {
+		{ 1.0, TEXT("wheel in"), EKeys::MouseScrollUp, true },
+		{ 3.0, TEXT("wheel out"), EKeys::MouseScrollDown, true },
+		{ 5.0, TEXT("middle down"), EKeys::MiddleMouseButton, true },
+		{ 5.7, TEXT("middle up"), EKeys::MiddleMouseButton, false },
+		{ 8.0, TEXT("left down"), EKeys::LeftMouseButton, true },
+		{ 8.7, TEXT("left up"), EKeys::LeftMouseButton, false },
+		{ 11.0, TEXT("key down"), EKeys::Left, true },
+		{ 11.5, TEXT("key up"), EKeys::Left, false },
+		// Shift is a camera move we leave to the game: it zooms in and springs back.
+		{ 15.0, TEXT("shift down"), EKeys::LeftShift, true },
+		{ 15.4, TEXT("shift up"), EKeys::LeftShift, false },
+		// Out as far as the game lets the camera go, and further.
+		{ 19.0, TEXT("far out"), EKeys::MouseScrollDown, true },
+		{ 19.1, TEXT(""), EKeys::MouseScrollDown, true },
+		{ 19.2, TEXT(""), EKeys::MouseScrollDown, true },
+		{ 19.3, TEXT(""), EKeys::MouseScrollDown, true },
+	};
+	// With each button down the cursor goes an eighth of the picture to the right
+	// in half a second, and back later.
+	const double Sweeps[][2] = { { 5.05, 6.5 }, { 8.05, 9.5 } };
+	constexpr double End = 26.0;
+	if (!bRecord)
+	{
+		double Across = 0.0;
+		for (const double* Sweep : Sweeps)
+		{
+			if (T >= Sweep[0] && T < Sweep[1])
+			{
+				Across = FMath::Clamp((T - Sweep[0]) / 0.5, 0.0, 1.0);
+			}
+		}
+		BenchCursor = FVector2D(0.5 + 0.125 * Across, 0.55);
+		BenchEvent.Reset();
+		while (BenchStep < UE_ARRAY_COUNT(Steps) && T >= Steps[BenchStep].At)
+		{
+			const FStep& Step = Steps[BenchStep++];
+			BenchEvent = Step.Name;
+			HandleKey(Step.Key, Step.bDown ? IE_Pressed : IE_Released);
+		}
+		return;
+	}
+	const FVector Eye = Camera->GetComponentLocation();
+	const FRotator Looks = Camera->GetComponentRotation();
+	FVector Under = FVector::ZeroVector;
+	const FBW1Pose Pose{ Eye, Eye + Looks.Vector() * 100.0 };
+	TraceLand(Eye, FBW1NativeCamera::CursorRay(Pose, *BenchCursor, Camera->FieldOfView, GameAspect), Under);
+	BenchRows.Add(FString::Printf(TEXT("%.4f,%s,%.5f,%.5f,%.2f,%.2f,%.2f,%.4f,%.4f,%d,%llu,%.2f,%.2f,%.2f"), T, *BenchEvent, BenchCursor->X, BenchCursor->Y,
+		Eye.X, Eye.Y, Eye.Z, Looks.Yaw, Looks.Pitch, int32(NativeCamera.GetAuthority() == FBW1NativeCamera::EAuthority::Native), Status.Frame,
+		Under.X, Under.Y, Under.Z));
+	if (T > End)
+	{
+		bCameraBench = false;
+		const FString Path = ResolveProjectPath(TEXT("../../local/camera-bench")) / (bNativeCamera ? TEXT("native.csv") : TEXT("game.csv"));
+		BenchRows.Insert(TEXT("t,event,u,v,eye_x,eye_y,eye_z,yaw,pitch,native,game_frame,under_x,under_y,under_z"), 0);
+		FFileHelper::SaveStringArrayToFile(BenchRows, *Path);
+		UE_LOG(LogBW1, Display, TEXT("Saved the camera bench to %s"), *Path);
+		UKismetSystemLibrary::QuitGame(this, nullptr, EQuitPreference::Quit, false);
+	}
+}
+
+void ABW1World::ForwardMouse()
+{
+	const TOptional<FVector2D> Cursor = GameCursor();
+	// Not for less than about half a pixel of the game's picture.
+	if (!Cursor || Cursor->Equals(LastMouse, 5e-4))
+	{
+		return;
+	}
+	LastMouse = *Cursor;
+	Bridge->MouseMove(float(Cursor->X), float(Cursor->Y), GameAspect);
+}
+
+void ABW1World::TickNativeCamera(float DeltaSeconds, float Alpha)
+{
+	FBW1NativeCamera::FFrame Frame;
+	Frame.Now = FPlatformTime::Seconds();
+	Frame.DeltaSeconds = DeltaSeconds;
+	Frame.Cursor = GameCursor();
+	Frame.FovDeg = Camera->FieldOfView;
+	Frame.Aspect = GameAspect;
+	// The game's camera as ApplyCamera has just shown it.
+	Frame.Game.Eye = Camera->GetComponentLocation();
+	for (int32 i = 0; i < 3; ++i)
+	{
+		Frame.Game.Focus[i] = FMath::Lerp(PrevCamera.Focus[i], NextCamera.Focus[i], Alpha);
+	}
+	Frame.GameFrame = Status.Frame;
+	Frame.Link = Status.Linked ? &Status.Link : nullptr;
+
+	const FBW1NativeCamera::FShown Shown = NativeCamera.Tick(Frame);
+	// Before this frame's mouse (see ForwardMouse): the game then has them together.
+	if (Shown.bDrive)
+	{
+		Bridge->CameraDrive(Shown.Pose.Eye, Shown.Pose.Focus, Shown.Sample);
+	}
+	else if (bDrivingCamera)
+	{
+		Bridge->CameraRelease();
+	}
+	bDrivingCamera = Shown.bDrive;
+	const FVector Dir = Shown.Pose.Focus - Shown.Pose.Eye;
+	if (!Dir.IsNearlyZero())
+	{
+		Camera->SetWorldLocationAndRotation(Shown.Pose.Eye, Dir.Rotation());
+	}
 }
 
 void ABW1World::ShapeWindow()
@@ -1027,7 +1219,10 @@ bool ABW1World::HandleKey(const FKey& Key, EInputEvent Event)
 	if (Key == EKeys::LeftMouseButton || Key == EKeys::RightMouseButton || Key == EKeys::MiddleMouseButton)
 	{
 		ForwardMouse();
-		Bridge->MouseButton(Key == EKeys::LeftMouseButton ? 0 : Key == EKeys::RightMouseButton ? 1 : 2, bDown);
+		const uint32 Button = Key == EKeys::LeftMouseButton ? 0 : Key == EKeys::RightMouseButton ? 1 : 2;
+		Bridge->MouseButton(Button, bDown);
+		// The game gets everything, as ever; our camera makes of it what it does.
+		NativeCamera.Button(Button, bDown, GameCursor(), bLandUnderHand, FPlatformTime::Seconds());
 		return true;
 	}
 	if (Key == EKeys::MouseScrollUp || Key == EKeys::MouseScrollDown)
@@ -1035,11 +1230,22 @@ bool ABW1World::HandleKey(const FKey& Key, EInputEvent Event)
 		if (bDown)
 		{
 			Bridge->Wheel(Key == EKeys::MouseScrollUp ? 120 : -120);
+			NativeCamera.Wheel(Key == EKeys::MouseScrollUp ? 1 : -1, FPlatformTime::Seconds());
 		}
 		return true;
 	}
 	if (const uint32 Vk = BW1VirtualKeyFor(Key))
 	{
+		using EArrow = FBW1NativeCamera::EKey;
+		const TPair<FKey, EArrow> Arrows[] = { { EKeys::Left, EArrow::Left }, { EKeys::Right, EArrow::Right }, { EKeys::Up, EArrow::Up }, { EKeys::Down, EArrow::Down } };
+		NativeCamera.OtherInput();
+		for (const TPair<FKey, EArrow>& Arrow : Arrows)
+		{
+			if (Key == Arrow.Key)
+			{
+				NativeCamera.Key(Arrow.Value, bDown);
+			}
+		}
 		Bridge->Key(Vk, bDown);
 		return true;
 	}
@@ -1064,6 +1270,13 @@ void ABW1World::StartCompare()
 	if (bShowOriginal)
 	{
 		SetShowOriginal(false);
+	}
+	if (bNativeCamera)
+	{
+		// The game keeps the pose it has; our camera takes it up again afterwards.
+		NativeCamera.Reset();
+		Bridge->CameraRelease();
+		bDrivingCamera = false;
 	}
 	Bridge->SetHold(true);
 	Compare = ECompare::AwaitingHold;

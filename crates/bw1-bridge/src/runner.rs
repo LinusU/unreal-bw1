@@ -5,6 +5,7 @@ use crate::game::Snapshot;
 use crate::session::{Config, Session};
 use anyhow::Result;
 use serde_json::Value;
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -133,6 +134,8 @@ fn run(
     let mut last_snapshot = f64::NEG_INFINITY;
     // When the current hold began.
     let mut held_since: Option<Instant> = None;
+    // Input not yet given to the guest.
+    let mut pending: VecDeque<Value> = VecDeque::new();
     while !stop.load(Ordering::Relaxed) {
         // Before the hold check, so a held guest is saved as it is held.
         for path in checkpoints.try_iter() {
@@ -151,9 +154,6 @@ fn run(
             wall0 += since.elapsed();
             held_since = None;
         }
-        let events: Vec<Value> = input.try_iter().collect();
-        s.input(events)?;
-
         // Keep guest time at or behind wall time; if emulation is slower than real
         // time the game simply runs slow.
         let ahead = (s.virtual_s - virt0) - wall0.elapsed().as_secs_f64();
@@ -161,6 +161,10 @@ fn run(
             std::thread::sleep(Duration::from_secs_f64(ahead.min(0.05)));
             continue;
         }
+        // As late as can be, so the guest's next frame has the newest there is.
+        pending.extend(input.try_iter());
+        let events = next_input(&mut pending, &mut s)?;
+        s.input(events)?;
         let presented = s.advance(0.1)?;
         if let Some(ended) = s.ended {
             let mut sh = shared.lock().unwrap();
@@ -205,4 +209,46 @@ fn run(
         }
     }
     Ok(())
+}
+
+/// Take the input for the guest's next frame off the queue.
+///
+/// Camera poses ride the same queue as the mouse (see [`Runner::send`]): the last one
+/// taken is what the frame's camera becomes, so the game sees each mouse position with
+/// the camera its sender showed it under. While the camera is driven, a button going
+/// down or up ends the frame's input, so the game makes of a click what the player
+/// saw when clicking, not what came after.
+fn next_input(pending: &mut VecDeque<Value>, s: &mut Session) -> Result<Vec<Value>> {
+    let mut events = Vec::new();
+    while let Some(e) = pending.pop_front() {
+        match e["type"].as_str() {
+            Some("camera") => {
+                s.hook_camera()?;
+                s.drive = serde_json::from_value(e["drive"].clone()).ok();
+            }
+            Some("mouse_button") if s.drive.is_some() => {
+                events.push(e);
+                break;
+            }
+            _ => events.push(e),
+        }
+    }
+    Ok(events)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use crate::camera::{Drive, Pose};
+    use serde_json::json;
+
+    #[test]
+    fn a_camera_event_carries_its_pose() {
+        let d = Drive { pose: Pose { eye: [1.0, 2.0, 3.0], focus: [4.0, 5.0, 6.0] }, sample: 7 };
+        let back: Option<Drive> = serde_json::from_value(json!({ "type": "camera", "drive": d })["drive"].clone()).ok();
+        assert_eq!(back.map(|d| (d.pose, d.sample)), Some((d.pose, 7)));
+        let none: Option<Drive> = serde_json::from_value(json!({ "type": "camera" })["drive"].clone()).ok();
+        assert!(none.is_none());
+    }
 }

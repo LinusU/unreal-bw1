@@ -147,6 +147,29 @@ extern "C"
 		float Color[4];
 	};
 
+	/** What the game's camera did in its last frame, once it can be driven. Poses are in Unreal space. */
+	struct FBW1CameraLinkRaw
+	{
+		/** How many frames the game has set its camera in, and the last of them: the status is of that frame if its Frame is the same. */
+		uint64 Serial;
+		uint64 Frame;
+		/** The camera that frame started from, and where the game's own camera code wanted it then. */
+		float FromEye[3];
+		float FromFocus[3];
+		float WantedEye[3];
+		float WantedFocus[3];
+		/** The camera is the player's to move: no script, flight or fight has it. */
+		uint32 Drivable;
+		/** The sample (see FBW1Bridge::CameraDrive) the frame was drawn with, or 0 if with the game's own camera. */
+		uint32 Applied;
+		/** The camera moves the game allows the player: 1 pitch, 2 turn, 4 zoom, 8 drag the land, 0x20 the middle button. */
+		uint32 Features;
+		/** What the hand is doing to the game's camera (3: it holds the land), and the buttons the camera sees held. */
+		uint32 Hand;
+		uint32 Buttons;
+		uint32 Reserved;
+	};
+
 	struct FBW1StatusRaw
 	{
 		uint64 Frame;
@@ -165,6 +188,9 @@ extern "C"
 		uint32 HandTopology;
 		/** How many animated objects Posed gives. */
 		uint32 PosedCount;
+		/** Set once the game's camera can be driven (see FBW1Bridge::CameraDrive). */
+		uint32 Linked;
+		FBW1CameraLinkRaw Link;
 	};
 }
 
@@ -201,6 +227,18 @@ public:
 	void Wheel(int32 Delta);
 	void Key(uint32 VirtualKey, bool bDown);
 
+	/**
+	 * Give the game this camera from its next frame on, until the next call or
+	 * CameraRelease. It goes in order with the mouse and keys sent before and after
+	 * it, and nothing waits for the game: a game frame takes the last pose sent
+	 * before it, and its FBW1CameraLinkRaw::Applied then names it by Sample (not 0).
+	 * The first call of either makes FBW1StatusRaw::Link be filled in, and the
+	 * entities be all those round the camera rather than those the game had in view.
+	 */
+	void CameraDrive(const FVector& Eye, const FVector& Focus, uint32 Sample);
+	/** Leave the game's camera to the game again. */
+	void CameraRelease();
+
 	/** Capture the game's own frames (needed only while they are shown). */
 	void SetOriginal(bool bOn);
 	/** Stop the guest after its next frame, or let it run again. */
@@ -234,6 +272,8 @@ private:
 	void (*MouseButtonFn)(void*, uint32, int32) = nullptr;
 	void (*WheelFn)(void*, int32) = nullptr;
 	void (*KeyFn)(void*, uint32, int32) = nullptr;
+	void (*CameraDriveFn)(void*, const float*, const float*, uint32) = nullptr;
+	void (*CameraReleaseFn)(void*) = nullptr;
 	void (*SetOriginalFn)(void*, int32) = nullptr;
 	const uint8* (*FrameFn)(void*, uint32*, uint32*, uint64*) = nullptr;
 	void (*SetHoldFn)(void*, int32) = nullptr;

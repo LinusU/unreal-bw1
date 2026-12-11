@@ -113,6 +113,40 @@ pub struct Bw1Status {
     pub hand_topology: u32,
     /// How many animated objects [`bw1_posed`] gives.
     pub posed_count: u32,
+    /// Set once the game's camera can be driven (see [`bw1_camera_drive`]).
+    pub linked: u32,
+    pub link: Bw1CameraLink,
+}
+
+/// What the game's camera did in its last frame, once it can be driven (see
+/// [`crate::camera::Link`]). Poses are in Unreal space.
+#[repr(C)]
+#[derive(Default)]
+pub struct Bw1CameraLink {
+    /// How many frames the game has set its camera in, and the last of them: the
+    /// status is of that frame if its `frame` is the same.
+    pub serial: u64,
+    pub frame: u64,
+    /// The camera that frame started from, and where the game's own camera code
+    /// wanted it then.
+    pub from_eye: [f32; 3],
+    pub from_focus: [f32; 3],
+    pub wanted_eye: [f32; 3],
+    pub wanted_focus: [f32; 3],
+    /// The camera is the player's to move: no script, flight or fight has it.
+    pub drivable: u32,
+    /// The sample (see [`bw1_camera_drive`]) the frame was drawn with, or 0 if it
+    /// was drawn with the game's own camera.
+    pub applied: u32,
+    /// The camera moves the game allows the player (`CameraHelp::EnabledFeatures`):
+    /// 1 pitch, 2 turn, 4 zoom, 8 drag the land, 0x20 the middle button.
+    pub features: u32,
+    /// What the hand is doing to the game's camera (`HandStatus`: 1 zooming, 2 the
+    /// middle button is down, 3 it holds the land), and the buttons the camera sees
+    /// held (1 left, 2 middle).
+    pub hand: u32,
+    pub buttons: u32,
+    pub reserved: u32,
 }
 
 /// An animated object as the game poses it this frame (see [`bw1_posed`]).
@@ -286,6 +320,23 @@ pub unsafe extern "C" fn bw1_poll(h: *mut Handle, out: *mut Bw1Status) -> i32 {
     drop(sh);
     out.frame = snap.frame;
     out.virtual_s = snap.virtual_s;
+    out.linked = snap.link.is_some() as u32;
+    if let Some(l) = &snap.link {
+        out.link = Bw1CameraLink {
+            serial: l.serial,
+            frame: l.frame,
+            from_eye: ue(l.from.eye, 100.0),
+            from_focus: ue(l.from.focus, 100.0),
+            wanted_eye: ue(l.wanted.eye, 100.0),
+            wanted_focus: ue(l.wanted.focus, 100.0),
+            drivable: l.drivable as u32,
+            applied: l.applied.unwrap_or(0),
+            features: l.features,
+            hand: l.hand,
+            buttons: l.buttons,
+            reserved: 0,
+        };
+    }
     out.in_game = (!snap.land.is_empty()) as u32;
     out.camera = Bw1Camera {
         eye: ue(snap.camera.eye, 100.0),
@@ -575,6 +626,40 @@ pub fn viewport_to_game(u: f32, v: f32, aspect: f32, w: f32, h: f32) -> (i32, i3
     (x.min(w as i32 - 1), y)
 }
 
+/// Unreal centimetres to the game's metres (the inverse of [`ue`]).
+fn game(v: [f32; 3]) -> [f32; 3] {
+    [v[1] / 100.0, v[2] / 100.0, v[0] / 100.0]
+}
+
+/// Give the game this camera (Unreal space) from its next frame on, until the next
+/// call or [`bw1_camera_release`]. It applies in order with the mouse and keys sent
+/// before and after it, without waiting for the game: a frame takes the last pose
+/// sent before it, and [`Bw1CameraLink::applied`] then names it by `sample`, which
+/// must not be 0. The game only takes it while the camera is the player's to move
+/// ([`Bw1CameraLink::drivable`]).
+///
+/// The first call of this or of [`bw1_camera_release`] makes the game's camera
+/// drivable: from then on [`Bw1Status::link`] is filled in, and the entities are all
+/// those round the camera rather than only those the game had in view.
+///
+/// # Safety
+/// `h` from [`bw1_start`]; `eye` and `focus` point at three floats each.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bw1_camera_drive(h: *mut Handle, eye: *const f32, focus: *const f32, sample: u32) {
+    let (eye, focus) = unsafe { (*(eye as *const [f32; 3]), *(focus as *const [f32; 3])) };
+    let drive = crate::camera::Drive { pose: crate::camera::Pose { eye: game(eye), focus: game(focus) }, sample };
+    unsafe { &*h }.runner.send(json!({ "type": "camera", "drive": drive }));
+}
+
+/// Leave the game's camera to the game again (see [`bw1_camera_drive`]).
+///
+/// # Safety
+/// `h` from [`bw1_start`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bw1_camera_release(h: *mut Handle) {
+    unsafe { &*h }.runner.send(json!({ "type": "camera" }));
+}
+
 /// `button`: 0 left, 1 right, 2 middle.
 ///
 /// # Safety
@@ -649,6 +734,11 @@ fn scan_code(vk: u32) -> (u32, bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn game_space_is_the_inverse_of_unreal_space() {
+        assert_eq!(game(ue([1.0, 2.0, 3.0], 100.0)), [1.0, 2.0, 3.0]);
+    }
 
     #[test]
     fn viewport_mapping_matches_game_at_4_3() {

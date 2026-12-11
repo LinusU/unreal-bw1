@@ -49,6 +49,8 @@ TUniquePtr<FBW1Bridge> FBW1Bridge::Start(const FString& LibraryPath, const FStri
 	Resolve(B->MouseButtonFn, TEXT("bw1_mouse_button"));
 	Resolve(B->WheelFn, TEXT("bw1_wheel"));
 	Resolve(B->KeyFn, TEXT("bw1_key"));
+	Resolve(B->CameraDriveFn, TEXT("bw1_camera_drive"));
+	Resolve(B->CameraReleaseFn, TEXT("bw1_camera_release"));
 	Resolve(B->SetOriginalFn, TEXT("bw1_set_original"));
 	Resolve(B->FrameFn, TEXT("bw1_frame"));
 	Resolve(B->SetHoldFn, TEXT("bw1_set_hold"));
@@ -119,6 +121,15 @@ void FBW1Bridge::MouseMove(float U, float V, float Aspect) { MouseMoveFn(Handle,
 void FBW1Bridge::MouseButton(uint32 Button, bool bDown) { MouseButtonFn(Handle, Button, bDown ? 1 : 0); }
 void FBW1Bridge::Wheel(int32 Delta) { WheelFn(Handle, Delta); }
 void FBW1Bridge::Key(uint32 VirtualKey, bool bDown) { KeyFn(Handle, VirtualKey, bDown ? 1 : 0); }
+
+void FBW1Bridge::CameraDrive(const FVector& Eye, const FVector& Focus, uint32 Sample)
+{
+	const FVector3f E(Eye), F(Focus);
+	const float EyeRaw[3] = { E.X, E.Y, E.Z }, FocusRaw[3] = { F.X, F.Y, F.Z };
+	CameraDriveFn(Handle, EyeRaw, FocusRaw, Sample);
+}
+
+void FBW1Bridge::CameraRelease() { CameraReleaseFn(Handle); }
 
 uint32 BW1VirtualKeyFor(const FKey& Key)
 {

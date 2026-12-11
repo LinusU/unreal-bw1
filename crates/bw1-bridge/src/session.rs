@@ -55,6 +55,12 @@ pub struct Session {
     pub halt: Option<String>,
     /// Where to write Drydock's report when the game halts.
     pub halt_report: Option<PathBuf>,
+    /// The guest stops where it sets its camera (see [`crate::camera`]).
+    hooked: bool,
+    /// The pose to give the game's camera there, if any.
+    pub drive: Option<crate::camera::Drive>,
+    /// What the last such stop found and did.
+    pub link: crate::camera::Link,
 }
 
 impl Session {
@@ -94,13 +100,33 @@ impl Session {
             ended: None,
             halt: None,
             halt_report: cfg.overlay.as_ref().and_then(|o| Some(o.parent()?.join("drydock-halt.json"))),
+            hooked: false,
+            drive: None,
+            link: Default::default(),
         })
+    }
+
+    /// From now on the game's camera can be driven with [`Self::drive`], each
+    /// snapshot says what the game's own camera wanted (its `link`), and has the
+    /// objects all round the camera instead of only those the game had in view.
+    pub fn hook_camera(&mut self) -> Result<()> {
+        if !self.hooked {
+            crate::camera::install(&mut self.dd)?;
+            self.hooked = true;
+        }
+        Ok(())
     }
 
     /// Advance the guest by up to `seconds` of virtual time, stopping early at a
     /// presented frame. Returns whether a frame was presented.
     pub fn advance(&mut self, seconds: f64) -> Result<bool> {
-        let r = self.dd.call("run", json!({ "seconds": seconds, "until_present": true }))?;
+        let mut r = self.dd.call("run", json!({ "seconds": seconds, "until_present": true }))?;
+        // The game is about to set its camera: see to that, and carry on.
+        while r["stop"]["Breakpoint"]["addr"].as_u64() == Some(crate::camera::HOOK as u64) {
+            let frame = r["frames_presented"].as_u64().unwrap_or(self.frames) + 1;
+            self.link = crate::camera::stopped(&mut self.dd, self.drive, &self.link, frame)?;
+            r = self.dd.call("run", json!({ "seconds": seconds, "until_present": true }))?;
+        }
         self.virtual_s = r["virtual_s"].as_f64().unwrap_or(self.virtual_s);
         let frames = r["frames_presented"].as_u64().unwrap_or(self.frames);
         let presented = frames != self.frames;
@@ -139,7 +165,12 @@ impl Session {
         snap.land = land;
         snap.camera = Reader::camera(&mut self.dd)?;
         snap.sky = Reader::sky(&mut self.dd)?;
-        (snap.entities, snap.posed) = self.reader.entities(&mut self.dd)?;
+        // All round the camera only while the game set its camera for this frame where
+        // we can drive it: in a temple's rooms it does not, and neither are its
+        // objects those of the land round the camera.
+        let wide = self.hooked && self.link.frame == self.frames;
+        (snap.entities, snap.posed) = self.reader.entities(&mut self.dd, wide.then_some(&snap.camera))?;
+        snap.link = self.hooked.then_some(self.link);
         snap.mists = Reader::mists(&mut self.dd)?;
         snap.hand = self.reader.hand(&mut self.dd)?;
         let at = crate::hand::position(&mut self.dd)?;

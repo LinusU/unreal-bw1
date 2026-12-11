@@ -5,6 +5,7 @@ pub mod drydock;
 pub mod ffi;
 pub mod game;
 pub mod anim;
+pub mod camera;
 pub mod hand;
 pub mod hud;
 pub mod runner;

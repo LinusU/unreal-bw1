@@ -7,6 +7,7 @@
 #include "BW1Bridge.h"
 #include "BW1Posed.h"
 #include "BW1Hud.h"
+#include "BW1NativeCamera.h"
 #include "BW1World.generated.h"
 
 class ABW1Effect;
@@ -216,6 +217,26 @@ private:
 	/** Show the animated objects Alpha of the way to their pose in the game's last frame. */
 	void PosePosed(float Alpha);
 	void ForwardMouse();
+	/** The cursor in the game's picture, 0 to 1 from its top left, if the mouse is over the window. */
+	TOptional<FVector2D> GameCursor() const;
+	/**
+	 * -BW1NativeCamera: move the player's camera here, every frame we draw, and give
+	 * the game each pose (see FBW1NativeCamera). Called once the game's camera is
+	 * shown, Alpha of the way to its newest, which stays shown while the game has
+	 * the camera.
+	 */
+	void TickNativeCamera(float DeltaSeconds, float Alpha);
+	/**
+	 * -BW1CameraBench: once in a land, turn the wheel, drag with each button and
+	 * hold a key, by the clock, and write what the camera shown did in every frame
+	 * to local/camera-bench/<native|game>.csv, then quit. For measuring how fast
+	 * the camera answers.
+	 */
+	void TickCameraBench(bool bRecord);
+	/** Where a ray first meets the land or the sea, if it does. */
+	bool TraceLand(const FVector& From, const FVector& Direction, FVector& OutHit) const;
+	/** The height of the land, or of the sea where that is higher. */
+	double LandHeight(double X, double Y) const;
 	void SetShowOriginal(bool bOn);
 	void ShapeWindow();
 	void UpdateOriginalTexture();
@@ -277,6 +298,20 @@ private:
 	double CameraBlendStart = 0.0;
 	double CameraBlendDuration = 1.0 / 30.0;
 	FVector2D LastMouse = FVector2D(-1.0, -1.0);
+	bool bNativeCamera = false;
+	FBW1NativeCamera NativeCamera;
+	/** The game is being given our camera poses. */
+	bool bDrivingCamera = false;
+	/** The game shows, by the hand, that the left button takes hold of the land there. */
+	bool bLandUnderHand = false;
+
+	bool bCameraBench = false;
+	/** When the bench began, its step, the cursor it holds, and what it has seen. */
+	double BenchStart = 0.0;
+	int32 BenchStep = 0;
+	TOptional<FVector2D> BenchCursor;
+	TArray<FString> BenchRows;
+	FString BenchEvent;
 	FString Error;
 	FBW1StatusRaw Status = {};
 	/** The game's screen aspect (width / height). */

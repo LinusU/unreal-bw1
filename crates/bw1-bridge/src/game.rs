@@ -21,6 +21,26 @@ const DRAW_OBJECTS: u32 = 0x00D1_D28C;
 const DRAW_OBJECT_ACTIVE: u32 = 0x00D1_A3AC;
 const DRAW_OBJECT_COUNT: u32 = 0x00D2_0198;
 const DRAW_OBJECT_MAX: usize = 3000;
+/// The objects of each 160 m square of the map, in view or not: `[32 * x + z]` points
+/// at `{ count, _, objects }`. The draw list is filled from the squares in view.
+const CELL_OBJECTS: u32 = 0x00D1_89D8;
+const CELLS: usize = 32;
+const CELL_SIZE: f32 = 160.0;
+/// The objects that are in no square, which the draw list takes too: how many, and
+/// (eight bytes on) where they are listed.
+const LOOSE_OBJECTS: u32 = 0x00D1_99E0;
+/// How far from the camera a square may be for its objects to be drawn.
+const DRAW_DISTANCE: u32 = 0x00C3_7200;
+/// Set once a thing is gone from the game, in the byte at this offset.
+const OBJ_GONE: usize = 0x0A;
+/// Squares this near the camera are taken whichever way it looks, in metres.
+const WIDE_NEAR: f32 = 2.0 * CELL_SIZE;
+/// How far outside the game's own view objects are still taken, in degrees: what a
+/// camera turning fast sweeps before the game has drawn its next frame.
+const WIDE_MARGIN: f32 = 30.0;
+/// The objects outside the game's view are read once in this many snapshots. Nobody
+/// sees them until the camera turns, and reading them all cost a quarter of a frame.
+const WIDE_EVERY: u32 = 4;
 /// `GGame*`.
 const GAME: u32 = 0x00D0_195C;
 /// `GLandscape::Filename`.
@@ -268,6 +288,9 @@ pub struct Snapshot {
     pub posed: Vec<crate::skin::Posed>,
     /// What the game shows on top of the picture.
     pub hud: crate::hud::Hud,
+    /// The camera as the game's own camera code wanted it and as it was driven from
+    /// outside, while that is on (see [`crate::camera`]).
+    pub link: Option<crate::camera::Link>,
 }
 
 /// State that only needs reading once per loaded level.
@@ -293,6 +316,10 @@ pub struct Reader {
     animator: crate::anim::Animator,
     /// The good and evil advisors' meshes in their bones' spaces.
     advisor_skins: [Option<crate::skin::Skin>; 2],
+    /// Snapshots taken of the objects all round the camera (see [`Self::around`]), and
+    /// those out of the game's view as they were when last read.
+    wide_count: u32,
+    unseen: (Vec<Entity>, Vec<crate::skin::Posed>),
 }
 
 impl Reader {
@@ -398,13 +425,78 @@ impl Reader {
         Ok(())
     }
 
-    pub fn entities(&mut self, dd: &mut Drydock) -> Result<(Vec<Entity>, Vec<crate::skin::Posed>)> {
+    /// The objects in the map squares a camera could have in view before the game
+    /// draws again: those near it, and those within [`WIDE_MARGIN`] of what it sees.
+    /// The game's own draw list has only what its last frame had in view, which is
+    /// too little for a camera that moves between the game's frames.
+    /// Returns those in the squares the game's view touches, then the rest.
+    fn around(dd: &mut Drydock, camera: &Camera) -> Result<(Vec<u32>, Vec<u32>)> {
+        let reach = f32::from_bits(dd.read_u32(DRAW_DISTANCE)?);
+        let grid = words(&dd.read(CELL_OBJECTS, CELLS * CELLS * 4)?);
+        let forward = crate::normalize(crate::sub(camera.focus, camera.eye));
+        // Half the view across its diagonal (the projection is 4:3).
+        let half_view = ((camera.fov * 0.5).tan() * (1.0f32 + 0.75 * 0.75).sqrt()).atan();
+        let mut lists = Vec::new();
+        for (i, &list) in grid.iter().enumerate() {
+            if list == 0 {
+                continue;
+            }
+            let centre = [((i / CELLS) as f32 + 0.5) * CELL_SIZE, camera.focus[1], ((i % CELLS) as f32 + 0.5) * CELL_SIZE];
+            let to = crate::sub(centre, camera.eye);
+            let flat = to[0].hypot(to[2]);
+            if flat > reach {
+                continue;
+            }
+            let distance = crate::dot(to, to).sqrt().max(1.0);
+            let angle = (crate::dot(to, forward) / distance).clamp(-1.0, 1.0).acos();
+            // The square as a ball round its middle.
+            let size = (CELL_SIZE * 0.71 / distance).min(1.0).asin();
+            if flat < WIDE_NEAR || angle < half_view + WIDE_MARGIN.to_radians() + size {
+                lists.push((list, angle < half_view + size));
+            }
+        }
+        let heads = Gather::read(dd, lists.iter().map(|&(l, _)| (l, 12)))?;
+        let arrays: Vec<(u32, usize, bool)> = lists
+            .iter()
+            .filter_map(|&(l, seen)| Some((heads.u32(l + 8)?, (heads.u32(l)? as usize).min(DRAW_OBJECT_MAX), seen)))
+            .filter(|&(at, n, _)| at != 0 && n != 0)
+            .collect();
+        let mem = Gather::read(dd, arrays.iter().map(|&(at, n, _)| (at, n * 4)))?;
+        let (mut seen, mut unseen) = (Vec::new(), Vec::new());
+        for (at, n, in_view) in arrays {
+            if let Some(b) = mem.bytes(at, n * 4) {
+                (if in_view { &mut seen } else { &mut unseen }).extend(words(b).into_iter().filter(|p| *p != 0));
+            }
+        }
+        let loose = words(&dd.read(LOOSE_OBJECTS, 12)?);
+        if loose[0] != 0 && loose[2] != 0 {
+            seen.extend(words(&dd.read(loose[2], (loose[0] as usize).min(DRAW_OBJECT_MAX) * 4)?).into_iter().filter(|p| *p != 0));
+        }
+        seen.truncate(DRAW_OBJECT_MAX);
+        unseen.truncate(DRAW_OBJECT_MAX - seen.len());
+        Ok((seen, unseen))
+    }
+
+    /// The objects to draw. With `wide`, the camera the frame was drawn with, they
+    /// are all that a camera moving on from there may see (see [`Self::around`])
+    /// instead of only what the game had in view.
+    pub fn entities(&mut self, dd: &mut Drydock, wide: Option<&Camera>) -> Result<(Vec<Entity>, Vec<crate::skin::Posed>)> {
         if self.mesh_index.is_empty() {
             self.load_mesh_pack(dd)?;
         }
         let count = (dd.read_u32(DRAW_OBJECT_COUNT)? as usize).min(DRAW_OBJECT_MAX);
         let mut objects = Vec::new();
-        if count != 0 {
+        // With `wide`: the objects out of the game's view, if they are read this time.
+        let mut unseen: Option<std::collections::HashSet<u32>> = None;
+        if let Some(camera) = wide {
+            let (seen, rest) = Self::around(dd, camera)?;
+            objects = seen;
+            self.wide_count = self.wide_count.wrapping_add(1);
+            if self.wide_count % WIDE_EVERY == 1 {
+                objects.extend(&rest);
+                unseen = Some(rest.into_iter().collect());
+            }
+        } else if count != 0 {
             let ptrs = words(&dd.read(DRAW_OBJECTS, count * 4)?);
             let active = words(&dd.read(DRAW_OBJECT_ACTIVE, count * 4)?);
             objects.extend(ptrs.iter().zip(&active).filter(|(p, a)| **p != 0 && **a != 0).map(|(p, _)| *p));
@@ -456,6 +548,10 @@ impl Reader {
         }
 
         let obj_mem = Gather::read(dd, objects.iter().map(|&p| (p, OBJ_SIZE)))?;
+        if wide.is_some() {
+            // The draw list leaves these out itself.
+            objects.retain(|&o| obj_mem.bytes(o + OBJ_GONE as u32, 1).is_some_and(|b| b[0] & 1 == 0));
+        }
         let mut g3d_ptrs = Vec::with_capacity(objects.len());
         for &o in &objects {
             g3d_ptrs.push(obj_mem.u32(o + OBJ_3D as u32).unwrap_or(0));
@@ -563,6 +659,20 @@ impl Reader {
             out.push(Entity { id: o, serial: obj_mem.u32(o + OBJ_SERIAL as u32).unwrap_or(0), mesh, mesh_ptr, matrix, object_type, morph, sink, posed: is_posed, cut, colour });
         }
         self.advisors(dd, &mut posed)?;
+        if wide.is_some() {
+            if let Some(unseen) = unseen {
+                // A scaffolding's id is its building's with the lowest bit set.
+                self.unseen = (
+                    out.iter().filter(|e| unseen.contains(&(e.id & !1))).cloned().collect(),
+                    posed.iter().filter(|p| unseen.contains(&p.id)).cloned().collect(),
+                );
+            } else {
+                // As they were when last read, but for those that have come into view.
+                let have: std::collections::HashSet<u32> = out.iter().map(|e| e.id).collect();
+                out.extend(self.unseen.0.iter().filter(|e| !have.contains(&e.id)).cloned());
+                posed.extend(self.unseen.1.iter().filter(|p| !have.contains(&p.id)).cloned());
+            }
+        }
         Ok((out, posed))
     }
 
@@ -718,6 +828,7 @@ impl Reader {
         self.hand = None;
         self.advisor_skins = Default::default();
         self.animator.reset();
+        self.unseen = Default::default();
     }
 }
 

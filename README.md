@@ -270,7 +270,62 @@ matrix per bone, which `CHand` animates every frame. Each vertex follows one bon
 needs `-SkipMeshes -MaterialsOnly` once. The bridge library and the Unreal module
 pass the hand in a struct they both know: build both.
 
+## The camera
+
+The game moves its camera once a game frame, 20 times a second, and we draw the
+steps in between. That is smooth but late: a turn of the wheel shows about 100 ms
+after it, and the land a hand drags trails the cursor by metres.
+
+With `-BW1NativeCamera` the player's camera is moved here instead, every frame we
+draw, and the game is told where it is:
+
+- `GCamera::Update` ends by handing the camera's position and focus to
+  `LH3DTech::UpdateCamera`, which makes every matrix the game draws and picks
+  with. The bridge stops the game at that call (a Drydock breakpoint at
+  `0x442622`; the game on disk is as it was) and writes our latest pose over the
+  two arguments and over the camera's own position and focus. The game then draws
+  that pose, picks with it and carries on from it. Poses go the way mouse and keys
+  go: sent without waiting, the newest wins.
+- The game still gets every mouse move and key, and still runs its own camera
+  code. What that code wants each frame is how we know whose camera it is. In a
+  script, a cutscene, a fight, a flight to a bookmark or a temple's rooms the
+  camera is not the player's to move, and the game's is shown. Elsewhere, when the
+  game's camera wants to go somewhere that we did not move it to (Shift, a double
+  click on the land, a key we do not handle), it is let go, and taken back when it
+  has come to rest. The picture blends over a quarter of a second each way.
+- Our camera does what the game's does, with its measures: the wheel and the up
+  and down keys zoom on what is in the middle of the picture, the middle button and
+  the left and right keys turn and tilt round it, and the left button takes hold of
+  the land, which then stays under the cursor. It keeps above the land and the sea,
+  and no higher than the game lets a camera be. Nothing in the game says how high
+  that is, so we go by where the game brings the camera back to after a zoom out.
+- A mouse button ends the input the game gets for a frame, so that a click is
+  judged with the camera and cursor it was made with.
+- The game lists the objects in its own view, which is a frame or two behind ours.
+  With the camera here the bridge takes the objects of every square of the map
+  within the game's draw distance that is in or near the view, or close by in any
+  direction, and Unreal culls them. Those out of the game's view are read every
+  fourth frame. A comparison's `info.json` lists them all.
+
+Tab, Cmd+P, `-BW1Restore`, `-BW1Capture` and `-BW1Replay` work as without it; a
+comparison is taken with the game's own camera.
+
+`-BW1CameraBench` runs the same wheel, drags and keys either way and writes each
+frame's camera to `local/camera-bench/<game|native>.csv`. From a checkpoint high
+over the sea, at 60 frames a second, milliseconds from the input to the first
+move and to half of the move:
+
+| | the game's camera | ours |
+|---|---|---|
+| wheel | 83–100, 200–217 | 0, 50 |
+| turn with the middle button | 83, 467 | 0, 283 |
+| drag the land | 133, 467 | 0, 267 |
+| turn with a key | 150, 500 | 0, 267 |
+| the land under the cursor in a drag | 16 m off, 26 m at worst | 0 m |
+
 ## Tools
+
+- `bw1 camera-test [config] [checkpoint]` moves the game's camera from outside for 60 frames and checks that the game draws each pose it was given and wants no other, then looks at something the hand names from another side and checks that the hand there names it again.
 
 - `bw1 probe --advance 2` runs the game, reads the snapshot, and draws terrain and object positions over the game's own screenshot in `local/probe/overlay.png`. Use it to check memory reads.
 - `bw1 bench [config] [seconds]` runs the game the way the renderer does and prints guest speed and the cost of each snapshot.
