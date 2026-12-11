@@ -131,7 +131,77 @@ void FBW1Hud::Load(const FString& GameRoot, TArray<TObjectPtr<UTexture2D>>& Keep
 	Keep.Add(Atmos);
 }
 
-void FBW1Hud::Draw(UCanvas* Canvas, const FBox2D& Rect, double Seconds, FProject Project, FGround Ground) const
+namespace
+{
+	/** How long a ball of fire's tail is, in seconds of its flight, and how many steps are kept. */
+	constexpr double TailSeconds = 1.4;
+	constexpr int32 MaxSteps = 120;
+	/** A jump this far is another ball, not the same one flying (cm). */
+	constexpr double SameBall = 40000.0;
+}
+
+void FBW1Hud::Set(const FBW1HudRaw& InState)
+{
+	State = InState;
+	const double Now = FPlatformTime::Seconds();
+	const int32 Count = FMath::Min<int32>(State.GlowCount, UE_ARRAY_COUNT(State.Glows));
+	// Each ball goes on with the tail of the one nearest to where it was.
+	TArray<FGlow> Next;
+	TArray<bool> Taken;
+	Taken.Init(false, Glows.Num());
+	for (int32 g = 0; g < Count; ++g)
+	{
+		const FVector At(State.Glows[g][0], State.Glows[g][1], State.Glows[g][2]);
+		int32 Best = INDEX_NONE;
+		double BestDistance = SameBall;
+		for (int32 i = 0; i < Glows.Num(); ++i)
+		{
+			const double D = Glows[i].Steps.IsEmpty() ? BestDistance : FVector::Distance(Glows[i].Steps.Last().At, At);
+			if (!Taken[i] && D < BestDistance)
+			{
+				Best = i;
+				BestDistance = D;
+			}
+		}
+		FGlow Glow;
+		if (Best != INDEX_NONE)
+		{
+			Taken[Best] = true;
+			Glow = MoveTemp(Glows[Best]);
+		}
+		if (Glow.Steps.IsEmpty() || !Glow.Steps.Last().At.Equals(At, 1.0))
+		{
+			Glow.Steps.Add({ Now, At });
+		}
+		while (Glow.Steps.Num() > MaxSteps || (Glow.Steps.Num() > 2 && Now - Glow.Steps[0].Time > TailSeconds + 0.5))
+		{
+			Glow.Steps.RemoveAt(0);
+		}
+		Next.Add(MoveTemp(Glow));
+	}
+	Glows = MoveTemp(Next);
+}
+
+void FBW1Hud::Clear()
+{
+	FMemory::Memzero(State);
+	Glows.Reset();
+}
+
+FVector FBW1Hud::Blended(const FGlow& Glow, double Now)
+{
+	const int32 N = Glow.Steps.Num();
+	if (N < 2)
+	{
+		return N ? Glow.Steps[0].At : FVector::ZeroVector;
+	}
+	// As the camera: from the step before towards the last, over one step's interval.
+	const FGlow::FStep &From = Glow.Steps[N - 2], &To = Glow.Steps[N - 1];
+	const double Interval = FMath::Clamp(To.Time - From.Time, 1.0 / 120.0, 0.25);
+	return FMath::Lerp(From.At, To.At, FMath::Clamp((Now - To.Time) / Interval, 0.0, 1.0));
+}
+
+void FBW1Hud::Draw(UCanvas* Canvas, const FBox2D& Rect, double Seconds, FProject Project, FGround Ground)
 {
 	// The rings round each player's influence: a curtain on the ground, brightest at
 	// its foot.
@@ -183,10 +253,16 @@ void FBW1Hud::Draw(UCanvas* Canvas, const FBox2D& Rect, double Seconds, FProject
 		}
 	}
 
-	// Balls of fire: a white-hot core in an orange glow, sized as seen from here.
-	for (uint32 g = 0; g < FMath::Min<uint32>(State.GlowCount, UE_ARRAY_COUNT(State.Glows)); ++g)
+	// Balls of fire: a white-hot core in an orange glow, sized as seen from here, with
+	// the way they have come trailing behind.
+	const double Now = FPlatformTime::Seconds();
+	for (const FGlow& Glow : Glows)
 	{
-		const FVector At(State.Glows[g][0], State.Glows[g][1], State.Glows[g][2]);
+		if (Glow.Steps.IsEmpty())
+		{
+			continue;
+		}
+		const FVector At = Blended(Glow, Now);
 		constexpr double Core = 900.0, Halo = 2400.0;
 		FVector2D Centre, Edge;
 		if (!Project(At, Centre) || !Project(At + FVector(0, 0, Core), Edge))
@@ -194,8 +270,55 @@ void FBW1Hud::Draw(UCanvas* Canvas, const FBox2D& Rect, double Seconds, FProject
 			continue;
 		}
 		const double R = FVector2D::Distance(Centre, Edge);
-		constexpr int32 Sides = 32;
 		TArray<FCanvasUVTri> Tris;
+		// The tail: a ribbon from the ball back along its steps, narrowing and fading out.
+		TArray<FVector> Way;
+		Way.Add(At);
+		for (int32 i = Glow.Steps.Num() - 1; i >= 0 && Now - Glow.Steps[i].Time < TailSeconds; --i)
+		{
+			if (!Glow.Steps[i].At.Equals(Way.Last(), 1.0))
+			{
+				Way.Add(Glow.Steps[i].At);
+			}
+		}
+		struct FJoint
+		{
+			FVector2D At;
+			double Fade;
+		};
+		TArray<FJoint> Joints;
+		double Walked = 0.0, Total = 0.0;
+		for (int32 i = 1; i < Way.Num(); ++i)
+		{
+			Total += FVector::Distance(Way[i - 1], Way[i]);
+		}
+		for (int32 i = 0; i < Way.Num(); ++i)
+		{
+			FVector2D On;
+			if (i > 0)
+			{
+				Walked += FVector::Distance(Way[i - 1], Way[i]);
+			}
+			if (Project(Way[i], On))
+			{
+				Joints.Add({ On, Total > 0.0 ? 1.0 - Walked / Total : 1.0 });
+			}
+		}
+		for (int32 i = 0; i + 1 < Joints.Num(); ++i)
+		{
+			const FVector2D Along = (Joints[i + 1].At - Joints[i].At).GetSafeNormal();
+			const FVector2D Across(-Along.Y, Along.X);
+			const auto Side = [&](const FJoint& J, double Sign) { return J.At + Across * Sign * R * (0.15 + 1.1 * J.Fade); };
+			const auto Hot = [](double Fade) { return FLinearColor(1.f, float(0.25 + 0.5 * Fade), float(0.05 + 0.2 * Fade), float(0.85 * Fade * Fade)); };
+			FCanvasUVTri T;
+			T.V0_Pos = Side(Joints[i], 1.0); T.V1_Pos = Side(Joints[i], -1.0); T.V2_Pos = Side(Joints[i + 1], -1.0);
+			T.V0_Color = T.V1_Color = Hot(Joints[i].Fade); T.V2_Color = Hot(Joints[i + 1].Fade);
+			Tris.Add(T);
+			T.V0_Pos = Side(Joints[i], 1.0); T.V1_Pos = Side(Joints[i + 1], -1.0); T.V2_Pos = Side(Joints[i + 1], 1.0);
+			T.V0_Color = Hot(Joints[i].Fade); T.V1_Color = T.V2_Color = Hot(Joints[i + 1].Fade);
+			Tris.Add(T);
+		}
+		constexpr int32 Sides = 32;
 		const auto Ring = [&](double From, double To, FLinearColor Inner, FLinearColor Outer)
 		{
 			for (int32 i = 0; i < Sides; ++i)
@@ -211,8 +334,10 @@ void FBW1Hud::Draw(UCanvas* Canvas, const FBox2D& Rect, double Seconds, FProject
 				Tris.Add(T);
 			}
 		};
-		Ring(0.0, R, FLinearColor(1.f, 0.97f, 0.85f, 1.f), FLinearColor(1.f, 0.7f, 0.3f, 0.9f));
-		Ring(R, R * Halo / Core, FLinearColor(1.f, 0.45f, 0.1f, 0.6f), FLinearColor(1.f, 0.2f, 0.05f, 0.f));
+		// White-hot at the centre, through yellow to the orange of its edge, then a red glow.
+		Ring(0.0, R * 0.6, FLinearColor(1.f, 1.f, 0.95f, 1.f), FLinearColor(1.f, 0.95f, 0.7f, 1.f));
+		Ring(R * 0.6, R, FLinearColor(1.f, 0.95f, 0.7f, 1.f), FLinearColor(1.f, 0.55f, 0.15f, 0.95f));
+		Ring(R, R * Halo / Core, FLinearColor(1.f, 0.4f, 0.08f, 0.75f), FLinearColor(0.9f, 0.1f, 0.02f, 0.f));
 		FCanvasTriangleItem Item(Tris, Canvas->DefaultTexture->GetResource());
 		Item.BlendMode = SE_BLEND_Translucent;
 		Canvas->DrawItem(Item);
@@ -256,6 +381,28 @@ void FBW1Hud::Draw(UCanvas* Canvas, const FBox2D& Rect, double Seconds, FProject
 		const FBW1PromptRaw& P = State.Prompts[i];
 		const FString String(reinterpret_cast<const UTF16CHAR*>(P.Text));
 		const FLinearColor Color = Argb(P.Color);
+		if (P.Flags & KeyCap)
+		{
+			// A key of the keyboard, as the game draws it: a pale cap on a darker base, the
+			// key's name on it. Its right edge is at the prompt's spot, centred on it.
+			constexpr double CapHeight = 18.0, Base = 5.0, Pad = 7.0, KeyText = 10.0;
+			const FSlateFontInfo KeyFont = Font(KeyText * S);
+			const double Wide = Width(String, KeyFont) / S + 2.0 * Pad;
+			const FVector2D Corner(P.X - 3.0 - Wide, P.Y - CapHeight * 0.5 - 1.0);
+			const float Fade = Argb(P.Tint).A;
+			const auto Plate = [&](FVector2D From, FVector2D Size, FLinearColor C)
+			{
+				FCanvasTileItem Item(At(From.X, From.Y), Size * S, C);
+				Item.BlendMode = SE_BLEND_Translucent;
+				Canvas->DrawItem(Item);
+			};
+			Plate(Corner + FVector2D(-1.0, 1.0), FVector2D(Wide + 2.0, CapHeight + Base), FLinearColor(0.10f, 0.08f, 0.04f, Fade));
+			Plate(Corner + FVector2D(0.0, Base), FVector2D(Wide, CapHeight - Base * 0.4), FLinearColor(0.33f, 0.28f, 0.17f, Fade));
+			Plate(Corner, FVector2D(Wide, CapHeight - 1.0), FLinearColor(0.74f, 0.71f, 0.58f, Fade));
+			Plate(Corner + FVector2D(0.0, CapHeight * 0.55), FVector2D(Wide, CapHeight * 0.45 - 1.0), FLinearColor(0.82f, 0.80f, 0.68f, Fade));
+			Text(Canvas, String, KeyFont, At(Corner.X + Pad, Corner.Y + (CapHeight - KeyText) * 0.5 - 1.0), FLinearColor(0.1f, 0.08f, 0.05f, Fade), 0.0);
+			continue;
+		}
 		const FSlateFontInfo FontInfo = Font(PromptText * 0.8 * S);
 		const double TextW = String.IsEmpty() ? 0.0 : Width(String, FontInfo) / S;
 		const double Icon = P.Icon > 0 && P.Icon < 128 ? P.Icon : 24.0;
@@ -327,25 +474,3 @@ void FBW1Hud::Draw(UCanvas* Canvas, const FBox2D& Rect, double Seconds, FProject
 		}
 	}
 }
-		if (P.Flags & KeyCap)
-		{
-			// A key of the keyboard, as the game draws it: a pale cap on a darker base, the
-			// key's name on it. Its right edge is at the prompt's spot, centred on it.
-			constexpr double CapHeight = 18.0, Base = 5.0, Pad = 7.0, KeyText = 10.0;
-			const FSlateFontInfo KeyFont = Font(KeyText * S);
-			const double Wide = Width(String, KeyFont) / S + 2.0 * Pad;
-			const FVector2D Corner(P.X - 3.0 - Wide, P.Y - CapHeight * 0.5 - 1.0);
-			const float Fade = Argb(P.Tint).A;
-			const auto Plate = [&](FVector2D From, FVector2D Size, FLinearColor C)
-			{
-				FCanvasTileItem Item(At(From.X, From.Y), Size * S, C);
-				Item.BlendMode = SE_BLEND_Translucent;
-				Canvas->DrawItem(Item);
-			};
-			Plate(Corner + FVector2D(-1.0, 1.0), FVector2D(Wide + 2.0, CapHeight + Base), FLinearColor(0.10f, 0.08f, 0.04f, Fade));
-			Plate(Corner + FVector2D(0.0, Base), FVector2D(Wide, CapHeight - Base * 0.4), FLinearColor(0.33f, 0.28f, 0.17f, Fade));
-			Plate(Corner, FVector2D(Wide, CapHeight - 1.0), FLinearColor(0.74f, 0.71f, 0.58f, Fade));
-			Plate(Corner + FVector2D(0.0, CapHeight * 0.55), FVector2D(Wide, CapHeight * 0.45 - 1.0), FLinearColor(0.82f, 0.80f, 0.68f, Fade));
-			Text(Canvas, String, KeyFont, At(Corner.X + Pad, Corner.Y + (CapHeight - KeyText) * 0.5 - 1.0), FLinearColor(0.1f, 0.08f, 0.05f, Fade), 0.0);
-			continue;
-		}
