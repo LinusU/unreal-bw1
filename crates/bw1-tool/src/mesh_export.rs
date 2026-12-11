@@ -238,6 +238,9 @@ fn standalone_meshes(data: &Path) -> Result<Vec<(String, l3d::Mesh)>> {
     }
     files.sort();
     let mut out = Vec::new();
+    // Meshes inside other files (the advisors, in their help sprites) go after the
+    // rest, so the indices before them stay as they were.
+    let mut embedded = Vec::new();
     for f in files {
         let mut bytes = std::fs::read(&f)?;
         if f.extension().is_some_and(|e| e.eq_ignore_ascii_case("zzz")) && bytes.len() > 4 {
@@ -247,20 +250,29 @@ fn standalone_meshes(data: &Path) -> Result<Vec<(String, l3d::Mesh)>> {
             }
             bytes = dec;
         }
-        if !bytes.starts_with(b"L3D0") {
-            continue;
-        }
         let rel = f.strip_prefix(data).unwrap_or(&f).with_extension("");
         let name: String = rel
             .to_string_lossy()
             .chars()
             .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
             .collect();
+        if !bytes.starts_with(b"L3D0") {
+            if f.extension().is_some_and(|e| e.eq_ignore_ascii_case("hd")) {
+                if let Some(at) = bytes.windows(4).position(|w| w == b"L3D0") {
+                    match l3d::Mesh::parse(&bytes[at..]) {
+                        Ok(m) => embedded.push((name, m)),
+                        Err(e) => eprintln!("{} at {at}: {e:#}", f.display()),
+                    }
+                }
+            }
+            continue;
+        }
         match l3d::Mesh::parse(&bytes) {
             Ok(m) => out.push((name, m)),
             Err(e) => eprintln!("{}: {e:#}", f.display()),
         }
     }
+    out.extend(embedded);
     Ok(out)
 }
 
