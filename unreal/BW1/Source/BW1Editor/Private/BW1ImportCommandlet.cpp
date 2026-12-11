@@ -27,6 +27,8 @@
 #include "Materials/MaterialExpressionLandscapeGrassOutput.h"
 #include "Materials/MaterialExpressionLandscapeLayerCoords.h"
 #include "Materials/MaterialExpressionMultiply.h"
+#include "Materials/MaterialExpressionSaturate.h"
+#include "Materials/MaterialExpressionLinearInterpolate.h"
 #include "Materials/MaterialExpressionCameraPositionWS.h"
 #include "Materials/MaterialExpressionCameraVectorWS.h"
 #include "Materials/MaterialExpressionCollectionParameter.h"
@@ -327,7 +329,7 @@ namespace BW1Import
 		M->BlendMode = BLEND_Masked;
 		// Open at the top: its inside shows.
 		M->TwoSided = true;
-		M->OpacityMaskClipValue = 0.5f;
+		M->OpacityMaskClipValue = CutOutAt;
 		auto* Tex = Expr<UMaterialExpressionTextureSampleParameter2D>(M, -700, 0);
 		Tex->ParameterName = TEXT("BaseTexture");
 		Tex->Texture = LoadObject<UTexture2D>(nullptr, TEXT("/Engine/EngineResources/WhiteSquareTexture.WhiteSquareTexture"));
@@ -355,7 +357,23 @@ namespace BW1Import
 		auto* Below = Expr<UMaterialExpressionSubtract>(M, -350, 550);
 		Below->A.Connect(0, Top);
 		Below->B.Connect(0, Z);
-		UMaterialEditingLibrary::ConnectMaterialProperty(Below, TEXT(""), MP_OpacityMask);
+		// Within the height, what is not see-through in the texture: the bars of a fence
+		// and the gaps of scaffolding, where the material's own is not opaque (UseAlpha).
+		auto* Inside = Expr<UMaterialExpressionSaturate>(M, -200, 550);
+		Inside->Input.Connect(0, Below);
+		auto* UseAlpha = Expr<UMaterialExpressionScalarParameter>(M, -700, 150);
+		UseAlpha->ParameterName = TEXT("UseAlpha");
+		UseAlpha->DefaultValue = 0.f;
+		auto* One = Expr<UMaterialExpressionConstant>(M, -700, 100);
+		One->R = 1.f;
+		auto* Seen = Expr<UMaterialExpressionLinearInterpolate>(M, -350, 450);
+		Seen->A.Connect(0, One);
+		Seen->B.Connect(4, Tex);
+		Seen->Alpha.Connect(0, UseAlpha);
+		auto* Mask = Expr<UMaterialExpressionMultiply>(M, -50, 500);
+		Mask->A.Connect(0, Inside);
+		Mask->B.Connect(0, Seen);
+		UMaterialEditingLibrary::ConnectMaterialProperty(Mask, TEXT(""), MP_OpacityMask);
 		UMaterialEditingLibrary::RecompileMaterial(M);
 		Save(M);
 		return M;

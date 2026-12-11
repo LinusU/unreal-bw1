@@ -984,11 +984,38 @@ void ABW1World::ApplyApart(uint32 Id, int32 Mesh, const FTransform& Transform, f
 			{
 				Instance->SetVectorParameterValue(TEXT("Tint"), Tint);
 			}
+			// Fences and the like have gaps in their textures to see through.
+			Instance->SetScalarParameterValue(TEXT("UseAlpha"), Own && Own->GetBlendMode() != BLEND_Opaque ? 1.f : 0.f);
 			C->SetMaterial(i, Instance);
 		}
 		C->RegisterComponent();
 	}
 	C->SetWorldTransform(Transform);
+	const bool bBall = Colour.A > 0.f && Source->GetName().Contains(TEXT("eye_ball"));
+	if (bBall && C->GetNumChildrenComponents() == 0)
+	{
+		// The pupil, a dark dot on the front of the ball (a mesh's front is its -X).
+		if (UStaticMesh* Sphere = LoadObject<UStaticMesh>(nullptr, TEXT("/Engine/BasicShapes/Sphere.Sphere")))
+		{
+			UStaticMeshComponent* Pupil = NewObject<UStaticMeshComponent>(this);
+			Pupil->SetupAttachment(C);
+			Pupil->SetMobility(EComponentMobility::Movable);
+			Pupil->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+			Pupil->SetCastShadow(false);
+			Pupil->SetStaticMesh(Sphere);
+			Pupil->SetRelativeLocation(FVector(-1.55, 0.0, -0.1));
+			Pupil->SetRelativeScale3D(FVector(0.02));
+			Pupil->SetMaterial(0, C->GetMaterial(0));
+			Pupil->RegisterComponent();
+			if (UMaterialInstanceDynamic* Dark = UMaterialInstanceDynamic::Create(C->GetMaterial(0), this))
+			{
+				Dark->SetVectorParameterValue(TEXT("Tint"), FLinearColor(0.01f, 0.008f, 0.008f));
+				Dark->SetScalarParameterValue(TEXT("Glow"), 0.f);
+				Pupil->SetMaterial(0, Dark);
+			}
+		}
+	}
+	C->SetCastShadow(Colour.A <= 0.f);
 	// The top, in world space: Cut of the way up from where it stands. The game
 	// measures the height on a scale of its own: 27.16 m for the temple, whose mesh
 	// is 22 m tall. Other buildings are taken to be the same.
