@@ -104,7 +104,9 @@ Theseus or later.
    the name prompt, so the first boot needs a name typed in.
 
 The game runs headless, held at each frame it presents until the bridge has read
-it, with its clock stopped meanwhile, as under Drydock.
+it, with its clock stopped meanwhile, as under Drydock. `-BW1NativeCamera` works
+too: `translate.sh` builds in the stop in `GCamera::Update` that the camera is
+driven from (see The camera).
 
 ## How it maps
 
